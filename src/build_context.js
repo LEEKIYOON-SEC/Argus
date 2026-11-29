@@ -32,6 +32,7 @@ function readKevCatalog(cacheDir) {
   }
 }
 
+
 const CVE_RE = /CVE-\d{4}-\d{4,}/gi;
 const cveIds = text => [...new Set((String(text || '').match(CVE_RE) || []).map(s => s.toUpperCase()))];
 
@@ -205,6 +206,94 @@ function build(inputs, now) {
   };
 }
 
+const PAGES_SCHEMA = 1;
+const LIST_FILE = 'cves-list.json';
+const PACKAGES_LIST_FILE = 'cve-packages-list.json';
+
+function packagesList(packages) {
+  if (!packages || !packages.packages) return null;
+  const out = Object.fromEntries(Object.entries(packages).filter(([k]) => k !== 'packages'));
+  const lite = {};
+  const fixed = [];
+  for (const [id, m] of Object.entries(packages.packages)) {
+    lite[id] = Object.fromEntries(Object.keys(m || {}).map(name => [name, {}]));
+    if (CTX.hasFix(m)) fixed.push(id);
+  }
+  return Object.assign(out, { lite: PAGES_SCHEMA, packages: lite, fixed });
+}
+
+function evidenceEntry(evidence, id) {
+  if (!evidence || evidence.schema !== 1) return null;
+  const out = {};
+  const kev = (evidence.kev || {})[id];
+  if (kev) out.kev = [kev[0], kev[1], Number.isInteger(kev[2]) ? (evidence.actions || [])[kev[2]] || '' : '', kev[3], kev[4]];
+  if ((evidence.edb || {})[id]) out.edb = evidence.edb[id];
+  if ((evidence.msf || {})[id]) out.msf = evidence.msf[id];
+  return Object.keys(out).length ? out : null;
+}
+
+function buildPages(inputs, now) {
+  const { cves, stats, products, packages, facts, evidence } = inputs;
+  const affectedOf = productDecoder(products);
+  const pk = (packages && packages.packages) || {};
+  const ff = (facts && facts.schema === 1 && facts.facts) || {};
+  const statsAt = (stats && stats.generated_at) || '';
+  const head = {
+    schema: PAGES_SCHEMA, generator: 'src/build_context.js', generated_at: now.toISOString(), stats_at: statsAt,
+    facts_at: (facts && facts.generated_at) || null,
+    evidence_at: (evidence && evidence.generated_at) || null,
+    evidence_sources: (evidence && evidence.sources) || null,
+  };
+  const shards = Array.from({ length: CTX.DETAIL_SHARDS }, (_, n) => Object.assign({ shard: n }, head, { cves: {} }));
+  for (const cve of cves) {
+    const id = String(cve.id || '').toUpperCase();
+    if (!id) continue;
+    const entry = { row: Object.assign({}, cve, { affected: affectedOf(cve) }) };
+    if (pk[id]) entry.packages = pk[id];
+    if (ff[id]) entry.facts = ff[id];
+    const ev = evidenceEntry(evidence, id);
+    if (ev) entry.evidence = ev;
+    shards[CTX.detailShardOf(id)].cves[id] = entry;
+  }
+  return {
+    list: { schema: PAGES_SCHEMA, generator: 'src/build_context.js', generated_at: now.toISOString(), stats_at: statsAt,
+            shards: CTX.DETAIL_SHARDS, rows: cves.map(CTX.listRowOf) },
+    packages: packagesList(packages),
+    shards,
+  };
+}
+
+function writePages(dataDir, pages) {
+  const listPath = path.join(dataDir, LIST_FILE);
+  const pkgPath = path.join(dataDir, PACKAGES_LIST_FILE);
+  const dir = path.join(dataDir, 'detail');
+  const tmp = `${dir}.tmp`;
+  const old = `${dir}.old`;
+  try {
+    for (const p of [listPath, pkgPath]) if (fs.existsSync(p)) fs.unlinkSync(p);
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.mkdirSync(tmp, { recursive: true });
+    let bytes = 0;
+    for (const s of pages.shards) {
+      const text = JSON.stringify(s);
+      bytes += Buffer.byteLength(text);
+      fs.writeFileSync(path.join(tmp, path.basename(CTX.detailShardFile(s.shard))), text);
+    }
+    fs.rmSync(old, { recursive: true, force: true });
+    if (fs.existsSync(dir)) fs.renameSync(dir, old);
+    fs.renameSync(tmp, dir);
+    fs.rmSync(old, { recursive: true, force: true });
+    if (pages.packages) writeAtomic(pkgPath, JSON.stringify(pages.packages));
+    writeAtomic(listPath, JSON.stringify(pages.list));
+    return { shards: pages.shards.length, shardBytes: bytes, listBytes: fs.statSync(listPath).size,
+             packagesBytes: pages.packages ? fs.statSync(pkgPath).size : 0 };
+  } catch (e) {
+    for (const p of [listPath, pkgPath]) { try { fs.unlinkSync(p); } catch (_) { } }
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+}
+
 function parseArgs(argv) {
   const out = { dataDir: path.join(ROOT, 'docs', 'data'), out: null, evidenceOut: null, today: null,
                 cacheDir: process.env.ARGUS_CACHE_DIR || path.join(ROOT, '.cache', 'rulesets') };
@@ -232,6 +321,7 @@ function main(argv) {
     packages: readJson(args.dataDir, 'cve-packages.json', false),
     lifecycle: readJson(args.dataDir, 'lifecycle.json', false),
     aliases: readJson(args.dataDir, 'lifecycle_aliases.json', false),
+    facts: readJson(args.dataDir, 'cve-facts.json', false),
     kevCatalog: readKevCatalog(args.cacheDir),
   };
   if (!Array.isArray(inputs.cves) || !inputs.cves.length) throw new Error('cves.json 이 비었다');
@@ -262,6 +352,17 @@ function main(argv) {
   } else {
     console.log(`  원 출처 캐시(${path.relative(ROOT, args.cacheDir) || args.cacheDir})가 없음 → cve-evidence.json 은 이월본을 그대로 둔다`);
   }
+
+  const pagesStarted = Date.now();
+  try {
+    const w = writePages(args.dataDir, buildPages(inputs, now));
+    const mb = n => (n / 1e6).toFixed(1);
+    console.log(`  화면용 파일: ${LIST_FILE} ${mb(w.listBytes)}MB · ${PACKAGES_LIST_FILE} ${mb(w.packagesBytes)}MB`
+                + ` · 상세 조각 ${w.shards}개 ${mb(w.shardBytes)}MB (${Date.now() - pagesStarted} ms)`);
+  } catch (e) {
+    console.error(`[!] 화면용 파일을 만들지 못함: ${e.message} — 화면은 전체 파일(cves.json)로 동작한다`);
+    return 1;
+  }
   return 0;
 }
 
@@ -271,7 +372,7 @@ function writeAtomic(file, text) {
     fs.writeFileSync(tmp, text);
     fs.renameSync(tmp, file);
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch (_) { /* 이미 없음 */ }
+    try { fs.unlinkSync(tmp); } catch (_) { }
     throw e;
   }
 }
@@ -285,4 +386,5 @@ if (require.main === module) {
   }
 }
 
-module.exports = { build, buildEvidence, parseCsv, productDecoder, readKevCatalog, parseArgs, main };
+module.exports = { build, buildEvidence, parseCsv, productDecoder, readKevCatalog, parseArgs, main,
+                   buildPages, writePages, packagesList, evidenceEntry, LIST_FILE, PACKAGES_LIST_FILE };

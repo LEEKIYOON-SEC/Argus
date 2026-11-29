@@ -7,6 +7,7 @@
 })(typeof window !== 'undefined' ? window : globalThis, function (LC) {
   'use strict';
 
+
   const EPSS_P_HIGH = 0.95;
   const EPSS_SCORE_HIGH = 0.093;
   const CVSS_CRITICAL = 9.0;
@@ -211,7 +212,7 @@
       AUTOMATABLE: auto === 'yes' ? 'yes' : auto === 'no' ? 'no' : 'unknown',
       RANSOMWARE: cve.is_kev_ransomware ? 'yes' : 'unknown',
       EOL_AFFECTED: lcf.state,
-      PATCH_AVAILABLE: patchState(d.packages),
+      PATCH_AVAILABLE: d.patch || patchState(d.packages),
       PUBLIC_DETECTION: detectionState(cve),
       HIGH_EPSS: epssHigh(cve),
       CRITICAL_CVSS: f.cvss === null ? 'unknown' : t(f.cvss >= CVSS_CRITICAL),
@@ -282,6 +283,7 @@
     if (states.PUBLIC_DETECTION === 'unknown') r.PUBLIC_DETECTION = ['rules_unlisted'];
     return r;
   }
+
 
   const SID = { 'CISA KEV': 'cisa-kev', 'VulnCheck KEV': 'vulncheck-kev', 'CISA SSVC': 'cisa-adp', 'Exploit-DB': 'exploit-db',
                 Metasploit: 'metasploit', 'PoC-in-GitHub': 'poc-in-github', OSV: 'osv', '공개 룰 색인': 'rule-index' };
@@ -817,6 +819,37 @@
     return ['cves', 'products', 'packages', 'lifecycle', 'aliases'].every(k => (a[k] || null) === (b[k] || null));
   }
 
+
+  const DETAIL_ONLY = ['analysis', 'rules', 'references', 'poc_urls', 'metasploit_modules', '_nuclei_url', '_exploit_db_url',
+                       'cvss_vector', 'ai_detail', 'ai_url', 'triggers', 'alerted', 'updated', 'nuclei_severity'];
+  const DETAIL_SHARDS = 512;
+
+  function detailShardOf(id) {
+    return parseInt(hashString(String(id || '').toUpperCase()), 16) % DETAIL_SHARDS;
+  }
+
+  function detailShardFile(n) {
+    return `detail/${String(n).padStart(3, '0')}.json`;
+  }
+
+  function ruleSourcesOf(cve) {
+    const r = (cve && cve.rules) || {};
+    const seen = new Set(['sigma', 'splunk', 'yara'].filter(k => r[k]));
+    for (const n of r.network || []) {
+      const s = ruleSource(n);
+      if (s) seen.add(s);
+    }
+    return [...seen];
+  }
+
+  function listRowOf(cve) {
+    const out = {};
+    for (const [k, v] of Object.entries(cve || {})) if (!DETAIL_ONLY.includes(k)) out[k] = v;
+    const sources = ruleSourcesOf(cve);
+    if (sources.length) out.rule_sources = sources;
+    return out;
+  }
+
   return {
     EPSS_P_HIGH, EPSS_SCORE_HIGH, CVSS_CRITICAL, URL, ENGINES, ENGINE_ORDER, RULE_FAMILIES, engineInfo, RULE_LICENSE, ruleSource, ruleTerms,
     ET_FILES, ruleSid, ruleLink,
@@ -828,5 +861,6 @@
     stateQuery, correlationQuery, parseRelease,
     MATRIX, yesQuery, trendDays, SEVERITIES, aggregate, aggregateItem, RECENT_SIGNALS, recentOf,
     qualityChecks, hashString, fingerprint, sameFingerprint,
+    DETAIL_ONLY, DETAIL_SHARDS, detailShardOf, detailShardFile, ruleSourcesOf, listRowOf,
   };
 });
