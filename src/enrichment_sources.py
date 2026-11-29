@@ -304,23 +304,27 @@ _poc_counts: Dict[str, int] = {}
 _poc_nicks: Dict[str, List[Tuple[str, int]]] = {}
 _nick_spell: Dict[str, "collections.Counter"] = collections.defaultdict(collections.Counter)
 
-
-_NICK = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{0,18}[A-Za-z])[-_ ]?([24])[-_ ]?shell(?!(?-i:[a-z0-9]))", re.I)
-
+_NICK = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{0,18}[A-Za-z])[-_ ]?([24])[-_ ]?(shell|root)(?!(?-i:[a-z0-9]))",
+                   re.I)
 NICKNAME_MIN_OWNERS = 3
 NICKNAME_MAX = 3
 
 
 def nickname_parts(text: str) -> List[Tuple[str, str]]:
-    return [(f"{m.group(1).lower()}{m.group(2)}shell", f"{m.group(1)}{m.group(2)}") for m in _NICK.finditer(text or "")]
+    return [(f"{m.group(1).lower()}{m.group(2)}{m.group(3).lower()}", f"{m.group(1)}{m.group(2)}")
+            for m in _NICK.finditer(text or "")]
 
 
-def _nick_display(spellings: "collections.Counter") -> str:
+def _nick_tail(key: str) -> str:
+    return "Root" if key.endswith("root") else "Shell"
+
+
+def _nick_display(key: str, spellings: "collections.Counter") -> str:
     cased = [(n, s) for s, n in spellings.items() if any(ch.isupper() for ch in s)]
     if cased:
-        return f"{max(cased)[1]}Shell"
+        return f"{max(cased)[1]}{_nick_tail(key)}"
     best = max((n, s) for s, n in spellings.items())[1]
-    return f"{best[:1].upper()}{best[1:]}Shell"
+    return f"{best[:1].upper()}{best[1:]}{_nick_tail(key)}"
 
 
 def _nicknames_of(repos: List[Tuple[str, str]]) -> List[Tuple[str, int]]:
@@ -337,11 +341,179 @@ def _nicknames_of(repos: List[Tuple[str, str]]) -> List[Tuple[str, int]]:
 def nickname_display(key: str) -> str:
     load_poc_index()
     spellings = _nick_spell.get(key)
-    return _nick_display(spellings) if spellings else ""
+    return _nick_display(key, spellings) if spellings else ""
+
+
+NICKNAME_WORD_MIN_OWNERS = 5
+NICKNAME_WORD_MAX_CVES = 3
+NICKNAME_PAIR_SHARE = 0.5
+_WORD_STOP = frozenset((
+    "poc pocs exploit exploits exploitation exploiting exploiter exp rce lpe privesc scanner scanners scan scanning "
+    "checker checkers check checks checking detect detector detection detections lab labs demo test tests tester "
+    "testing writeup writeups payload payloads vuln vulns vulnerability vulnerabilities vulnerable cve cves nuclei "
+    "template templates metasploit msf module modules python golang rust bash powershell docker env environment setup "
+    "reproduction reproduce reproducer repro mitigation mitigations patch patches patched fix fixes fixed analysis "
+    "research report mass auto automated proof concept study notes playground sandbox walkthrough tryhackme thm htb "
+    "hackthebox ctf challenge honeypot ioc iocs yara sigma rule rules sqli xss ssrf lfi rfi xxe csrf ssti idor "
+    "unauth unauthenticated authenticated bypass injection deserialization upload arbitrary remote code execution "
+    "codeexecution command script scripts hunter hunting finder chain chained fullchain public private advisory blog "
+    "article simple working sample example version main master attack the and for with from via of to in on an by my"
+).split())
+_WORD_CVE = re.compile(r"(?i)cve[-_]?\d{4}[-_]?\d{3,}")
+_WORD_TOKEN = re.compile(r"[A-Za-z]+|\d+|#")
+_WORD_CAMEL = re.compile(r"PoCs?|[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+_TEXT_RUN = re.compile(r"[A-Za-z]+")
+_AKA = re.compile(r"(?i)\b(?:a\.?k\.?a\.?|also known as|known as|dubbed|nicknamed)\s+(?:the\s+)?")
+_TITLE_NAME = re.compile(r"^\s*[^:\s][^:]{0,40}:\s*([A-Za-z][A-Za-z0-9]*)\s+[-–—]\s")
+_poc_text = ""
+_poc_blocks: List[Tuple[str, int, int]] = []
+_poc_words: Dict[str, Dict[str, dict]] = {}
+_word_cves: "collections.Counter" = collections.Counter()
+_words_loaded = False
+
+
+def _name_items(name: str) -> list:
+    items: list = []
+    for tok in _WORD_TOKEN.findall(_WORD_CVE.sub("#", name)):
+        if tok == "#":
+            items.append(None)
+        elif tok.isdigit():
+            items.append(tok)
+        else:
+            run: list = []
+            for part in _WORD_CAMEL.findall(tok) + [None]:
+                if part is not None and part.lower() not in _WORD_STOP:
+                    run.append(part)
+                    continue
+                if run:
+                    items.append(tuple(run) if sum(map(len, run)) >= 3 else None)
+                    run = []
+                if part is not None:
+                    items.append(None)
+    return items
+
+
+def _name_words(name: str) -> List[Tuple[str, str, Tuple[str, ...], str]]:
+    items = _name_items(name)
+    out = []
+    for i, seg in enumerate(items):
+        if not isinstance(seg, tuple):
+            continue
+        after = items[i + 1] if i + 1 < len(items) else None
+        digit = after if isinstance(after, str) and len(after) == 1 and after in "23456789" else ""
+        out.append(("".join(seg).lower(), "".join(seg), tuple(p.lower() for p in seg), digit))
+        prev = items[i - 1] if i else None
+        if isinstance(prev, tuple):
+            out.append((("".join(prev) + "".join(seg)).lower(), f"{''.join(prev)} {''.join(seg)}",
+                        tuple(p.lower() for p in prev + seg), digit))
+    return [w for w in out if len(w[0]) >= 5]
+
+
+def _words_of(repos: List[Tuple[str, str]]) -> Tuple[set, Dict[str, dict]]:
+    owners: Dict[str, set] = collections.defaultdict(set)
+    spell: Dict[str, set] = collections.defaultdict(set)
+    forms: Dict[str, set] = collections.defaultdict(set)
+    after: Dict[str, Dict[str, set]] = collections.defaultdict(lambda: collections.defaultdict(set))
+    for owner, name in repos:
+        who = owner.lower().split("-", 1)[0] or owner.lower()
+        for key, shown, parts, digit in _name_words(name):
+            owners[key].add(who)
+            spell[key].add((who, shown))
+            forms[key].add(parts)
+            if digit:
+                after[key][digit].add(who)
+    kept = {key: {"owners": len(who), "spell": collections.Counter(s for _w, s in spell[key]),
+                  "forms": frozenset(forms[key]), "after": {d: len(w) for d, w in after[key].items()}}
+            for key, who in owners.items() if len(who) >= NICKNAME_MIN_OWNERS}
+    return set(owners), kept
+
+
+def _load_words() -> None:
+    global _words_loaded
+    load_poc_index()
+    with _lock:
+        if _words_loaded:
+            return
+        _words_loaded = True
+        for cve_id, start, end in _poc_blocks:
+            keys, kept = _words_of(_POC_REPO.findall(_poc_text, start, end))
+            _word_cves.update(keys)
+            if kept:
+                _poc_words[cve_id] = kept
+
+
+def _text_words(text: str) -> Tuple[set, set]:
+    runs = _TEXT_RUN.findall(text or "")
+    low = [r.lower() for r in runs]
+    single = set(low)
+    for r in runs:
+        single.update(p.lower() for p in _WORD_CAMEL.findall(r))
+    joined = set(single)
+    for size in (2, 3):
+        joined.update("".join(low[i:i + size]) for i in range(len(low) - size + 1))
+    return joined, single
+
+
+def _word_display(stat: dict) -> str:
+    spell = stat["spell"]
+    mixed = [(n, s) for s, n in spell.items() if s != s.lower() and s != s.upper()]
+    if mixed:
+        shown = max(mixed)[1]
+    else:
+        shown = " ".join(w[:1].upper() + w[1:] for w in max((n, s) for s, n in spell.items())[1].split(" "))
+    digit, owners = max(stat["after"].items(), key=lambda kv: (kv[1], kv[0]), default=("", 0))
+    if digit and owners >= stat["owners"] * NICKNAME_PAIR_SHARE:
+        shown = f"{shown} {digit}"
+    return shown
+
+
+def named_in_original(title: str, text: str, key: str) -> bool:
+    body = f"{title or ''} {text or ''}"
+    for m in _AKA.finditer(body):
+        if body[:m.start()].rstrip().endswith("("):
+            continue
+        words = _TEXT_RUN.findall(body, m.end(), m.end() + 80)
+        if key in {"".join(words[:n]).lower() for n in (1, 2, 3)}:
+            return True
+    m = _TITLE_NAME.match(title or "")
+    return bool(m) and m.group(1).lower() == key
+
+
+def poc_word_nickname(cve_id: str, text: str = "", title: str = "", original: str = "") -> str:
+    _load_words()
+    stats = _poc_words.get(str(cve_id).upper())
+    if not stats:
+        return ""
+    shown = _text_words(text)
+    every = _text_words(" ".join((text, title or "", original or "")))
+
+    def written(key: str, words: Tuple[set, set]) -> bool:
+        known, single = words
+        return (key in known or any(len(w) > len(key) and key in w for w in single)
+                or any(len(f) > 1 and all(p in known for p in f) for f in stats[key]["forms"]))
+
+    def usable(key: str) -> bool:
+        if _word_cves[key] > NICKNAME_WORD_MAX_CVES:
+            return False
+        return not written(key, every) or (not written(key, shown) and named_in_original(title, original, key))
+
+    def rank(key: str) -> tuple:
+        return stats[key]["owners"], -_word_cves[key], len(key), key
+
+    picks = [k for k, st in stats.items() if st["owners"] >= NICKNAME_WORD_MIN_OWNERS and usable(k)]
+    if not picks:
+        return ""
+    best = max(picks, key=rank)
+    need = max(NICKNAME_MIN_OWNERS, stats[best]["owners"] * NICKNAME_PAIR_SHARE)
+    longer = [k for k, st in stats.items()
+              if len(k) > len(best) and (k.startswith(best) or k.endswith(best)) and st["owners"] >= need and usable(k)]
+    if longer:
+        best = max(longer, key=rank)
+    return _word_display(stats[best])
 
 
 def load_poc_index() -> Dict[str, List[str]]:
-    global _poc_loaded, _poc_ok
+    global _poc_loaded, _poc_ok, _poc_text
     with _lock:
         if _poc_loaded:
             return _poc_index
@@ -380,9 +552,11 @@ def load_poc_index() -> Dict[str, List[str]]:
                     repos = _POC_REPO.findall(text, m.end(), end)
                     if repos:
                         _poc_counts[cve_id] = len({(o.lower(), r.lower()) for o, r in repos})
+                        _poc_blocks.append((cve_id, m.end(), end))
                         nicks = _nicknames_of(repos)
                         if nicks:
                             _poc_nicks[cve_id] = nicks
+            _poc_text = text
             _poc_ok = bool(_poc_index)
             logger.info(f"  ✅ PoC 인덱스 로드 완료 ({len(_poc_index)}개 CVE 매핑)")
         except Exception as e:
@@ -415,19 +589,19 @@ def poc_count(cve_id: str) -> int:
 
 def poc_nicknames(cve_id: str) -> List[Tuple[str, int]]:
     load_poc_index()
-    return [(_nick_display(_nick_spell[key]), n) for key, n in _poc_nicks.get(str(cve_id).upper(), [])]
+    return [(_nick_display(key, _nick_spell[key]), n) for key, n in _poc_nicks.get(str(cve_id).upper(), [])]
 
 
 def tool_nicknames(cve_id: str, nuclei: bool = True, msf: bool = True) -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = []
     if nuclei:
         tpl = nuclei_template(cve_id)
-        for _key, shown in nickname_parts((tpl or {}).get("name", "")):
-            out.append((f"{shown}Shell", "nuclei"))
+        for key, shown in nickname_parts((tpl or {}).get("name", "")):
+            out.append((f"{shown}{_nick_tail(key)}", "nuclei"))
     if msf:
         for mod in metasploit_modules(cve_id):
-            for _key, shown in nickname_parts(str(mod.get("fullname") or "").replace("/", " ")):
-                out.append((f"{shown[:1].upper()}{shown[1:]}Shell", "metasploit"))
+            for key, shown in nickname_parts(str(mod.get("fullname") or "").replace("/", " ")):
+                out.append((f"{shown[:1].upper()}{shown[1:]}{_nick_tail(key)}", "metasploit"))
     return out
 
 
