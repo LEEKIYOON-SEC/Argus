@@ -9,8 +9,6 @@ class ConfigError(Exception):
 _TRANSLATION_CHAIN = (
     ("gemma-4-31b-it", "gemma_31b"),
     ("gemma-4-26b-a4b-it", "gemma_26b"),
-    ("gemini-3.1-flash-lite", "gemini_31"),
-    ("gemini-3.5-flash-lite", "gemini_35"),
 )
 
 

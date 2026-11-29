@@ -78,14 +78,17 @@ _EN_TYPE = re.compile(
     r"(?i)(?<![a-z])("
     r"xss|csrf|xsrf|ssrf|xxe|sqli|rce|lfi|rfi|idor|dos|ddos|redos|uaf|oob|crlf|ssti|toctou|mitm|"
     r"injection|overflow|underflow|over-?read|traversal|bypass|disclosure|leak|leakage|escalation|elevation|"
-    r"execution|deserialization|redirect|redirection|use[- ]after[- ]free|null pointer|dereference|"
+    r"execution|deseriali[sz]ation|redirect|redirection|use[- ]after[- ]free|null pointer|dereference|"
     r"race condition|spoofing|clickjacking|smuggling|forgery|cross[- ]site|scripting|denial|"
     r"out[- ]of[- ]bounds|double[- ]free|format string|hard-?coded|cleartext|plaintext|memory corruption|"
     r"type confusion|buffer|uninitiali[sz]ed|insecure|improper|incorrect|unauthenticated|unauthori[sz]ed|"
     r"arbitrary|privileges?|takeover|hijack|hijacking|poisoning|tampering|enumeration|brute[- ]force|"
     r"side[- ]channel|infinite loop|exhaustion|uncontrolled|prototype pollution|zip slip|file inclusion|"
     r"mass assignment|exposure|crash|deadlock|access control|weak|misconfiguration|fixation|symlink|"
-    r"external entity|padding oracle|sandbox escape|container escape"
+    r"external entity|padding oracle|sandbox escape|container escape|"
+    r"unquoted|broken authentication|missing authori[sz]ation|missing authentication|assertion failure|"
+    r"reachable assertion|write[- ]what[- ]where|file read|file write|shell upload|invalid pointer|"
+    r"backdoor|credential reflection"
     r")(?![a-z])")
 
 
@@ -243,16 +246,58 @@ CVEs:
 {numbered}"""
 
 
-def single_prompt(it: Dict) -> str:
-    return f"""
-Task: Translate Title and Summarize Description into Korean.
-{TITLE_RULES}
-[Input] {_fields(it, 1500)}
-[Format]
-제목: [Korean Title]
-내용: [Korean Summary (Max 3 lines)]
-Do NOT add intro/outro.
-"""
+_FENCE = re.compile(r"```(?:json)?")
+_NUM = re.compile(r"\s*(\d+)")
+
+
+def _answer_objects(text: str) -> list:
+    text = _FENCE.sub("", text or "").strip()
+    try:
+        whole = json.loads(text)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        whole = next((v for v in whole.values() if isinstance(v, list)), [whole])
+    if isinstance(whole, list):
+        return [o for o in whole if isinstance(o, dict)]
+    found, decoder = [], json.JSONDecoder()
+    i = text.find("{")
+    while i != -1:
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict) and ("title_ko" in obj or "desc_ko" in obj):
+            found.append(obj)
+            i = text.find("{", end)
+        else:
+            i = text.find("{", i + 1)
+    return found
+
+
+def parse_batch_answer(text: str, size: int) -> Dict[int, Tuple[str, str]]:
+    objs = _answer_objects(text)
+    nums = []
+    for o in objs:
+        m = _NUM.match(str(o.get("n", "")))
+        nums.append(int(m.group(1)) if m else None)
+    valid = [n for n in nums if n is not None]
+    if valid and min(valid) == 0 and max(valid) < size and len(set(valid)) == len(valid):
+        nums = [n + 1 if n is not None else None for n in nums]
+    if not any(n is not None and 1 <= n <= size for n in nums):
+        if len(objs) != size:
+            return {}
+        nums = list(range(1, size + 1))
+    out: Dict[int, Tuple[str, str]] = {}
+    for n, o in zip(nums, objs):
+        if n is None or not 1 <= n <= size or n in out:
+            continue
+        title = str(o.get("title_ko") or "").strip()
+        desc = str(o.get("desc_ko") or "").strip()
+        if title or desc:
+            out[n] = (title, desc)
+    return out
 
 
 def review(item: Dict, answer: Tuple[str, str]) -> Dict:
