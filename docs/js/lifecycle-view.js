@@ -1,4 +1,3 @@
-
 const LC_STATUS_TEXT = {
   ACTIVE: 'ACTIVE: 제조사의 기본 지원 기간',
   SECURITY_SUPPORT: 'SECURITY: 제조사가 보안 지원으로 밝힌 기간',
@@ -136,7 +135,7 @@ function lcGroup(slug, entries) {
   const fixedOnly = entries.some(e => e.basis === 'fixed');
   const rows = rels.map((rel, i) => lcRow(rel, axis, i >= LC_ROWS_SHOWN)).join('');
   const more = rels.length > LC_ROWS_SHOWN
-    ? `<button type="button" class="lc-toggle" onclick="lcToggleRows(this)" data-more="${rels.length - LC_ROWS_SHOWN}">버전 ${rels.length - LC_ROWS_SHOWN}개 더 보기</button>` : '';
+    ? `<button type="button" class="lc-toggle" data-action="lc-rows" data-more="${rels.length - LC_ROWS_SHOWN}">버전 ${rels.length - LC_ROWS_SHOWN}개 더 보기</button>` : '';
   return `<div class="lc-group">
     <div class="lc-group-head">
       <b class="lc-product">${escapeHtml(meta.label || slug)}</b>
@@ -393,7 +392,7 @@ function lcDetailHtml(p, m) {
       <thead><tr>${head.map(([h, t]) => `<th${t ? ` title="${escapeHtml(t)}"` : ''}>${h}</th>`).join('')}</tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    ${rest.length ? `<button type="button" class="lc-toggle" onclick="lcToggleRows(this)" data-more="${rest.length}" data-kind="${kind}">${kind} ${rest.length}개 더 보기</button>` : ''}
+    ${rest.length ? `<button type="button" class="lc-toggle" data-action="lc-rows" data-more="${rest.length}" data-kind="${kind}">${kind} ${rest.length}개 더 보기</button>` : ''}
     <div class="lc-src">${escapeHtml(names)}${names ? '<br>' : ''}출처: ${lcLink(p.meta.source_url, 'endoflife.date')}${
       isSafeUrl(p.meta.original_source_url) ? ` · 원출처 정책: ${lcLink(p.meta.original_source_url, lcHost(p.meta.original_source_url))}` : ''} · 수집 ${
       escapeHtml(lcFetched(p.meta.fetched_at))}</div>
@@ -496,7 +495,7 @@ function lcRefocus(selector) {
   try {
     const el = document.querySelector(selector);
     if (el && typeof el.focus === 'function') el.focus({ preventScroll: true });
-  } catch (e) {  }
+  } catch (e) { }
 }
 
 const lcSel = v => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : String(v).replace(/["\\]/g, '\\$&'));
