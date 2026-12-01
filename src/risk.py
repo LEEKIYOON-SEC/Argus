@@ -56,6 +56,8 @@ ALERTING_TRIGGERS: FrozenSet[str] = frozenset(
     t.key for t in _TRIGGERS if t.tier in ALERTING_TIERS
 )
 
+KEV_TRIGGERS: FrozenSet[str] = frozenset({"kev", "kev_ransomware", "vulncheck_kev"})
+
 
 def parse_vector(vector: Optional[str]) -> Dict[str, str]:
     out: Dict[str, str] = {}

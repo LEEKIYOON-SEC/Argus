@@ -170,6 +170,28 @@ def rule_key(rule: Dict) -> Tuple[str, str]:
     return engine, rule.get("url") or ""
 
 
+_REV = re.compile(r"\brev\s*:\s*(\d+)")
+_SIGMA_VER = re.compile(r"^(modified|date)\s*:\s*['\"]?([^'\"\s#]+)", re.M)
+_SPLUNK_VER = re.compile(r"^version\s*:\s*['\"]?([^'\"\s#]+)", re.M)
+
+
+def version(rule: Dict) -> str:
+    if not isinstance(rule, dict):
+        return ""
+    engine = rule.get("engine") or ""
+    code = rule.get("code") or ""
+    if engine in rule_license.NETWORK_ENGINES:
+        m = _REV.search(code)
+        return m.group(1) if m else ""
+    if engine == "sigma" and code:
+        found = dict(_SIGMA_VER.findall(code))
+        return found.get("modified") or found.get("date") or ""
+    if engine == "splunk" and code:
+        m = _SPLUNK_VER.search(code)
+        return m.group(1) if m else ""
+    return str(rule.get("ver") or "")
+
+
 class RuleManager:
     def __init__(self):
         logger.debug("RuleManager 초기화 (인덱스 조회 전용)")
@@ -221,9 +243,15 @@ class RuleManager:
 
 def missing(cve_id: str, snapshot) -> bool:
     network, single = _choose(RuleManager.lookup(cve_id))
-    want = {rule_key(entry) for entry, _ in network + list(single.values())}
+    picks = [entry for entry, _ in network + list(single.values())]
     snap = snapshot if isinstance(snapshot, dict) else {}
-    have = {rule_key(r) for r in (snap.get("network") or []) if isinstance(r, dict)}
     singles = [r for k, r in snap.items() if k != "network" and isinstance(r, dict)]
-    have.update(rule_key(r) for r in singles)
-    return bool(want - have) or any(_overrun(r) for r in singles)
+    have = {rule_key(r): r for r in [r for r in (snap.get("network") or []) if isinstance(r, dict)] + singles}
+    for entry in picks:
+        old = have.get(rule_key(entry))
+        if old is None:
+            return True
+        new_ver, old_ver = version(entry), version(old)
+        if new_ver and old_ver and new_ver != old_ver:
+            return True
+    return any(_overrun(r) for r in singles)

@@ -129,3 +129,14 @@ def write_rpd_state(rpd: Dict[str, Dict[str, int]]) -> None:
     data = _read_state()
     data["rpd"] = rpd or None
     _write_state(data)
+
+
+def read_rule_update_baseline() -> str:
+    v = _read_state().get("rule_update_baseline")
+    return v if isinstance(v, str) else ""
+
+
+def write_rule_update_baseline(built_at: str) -> None:
+    data = _read_state()
+    data["rule_update_baseline"] = built_at
+    _write_state(data)

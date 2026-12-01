@@ -14,6 +14,7 @@ import requests
 import enrichment_sources
 import pages
 import rule_license
+import rule_manager
 from fields import CVE_RE
 from logger import logger
 
@@ -31,6 +32,10 @@ MAX_PER_ENGINE = 3
 _REF_CVE = re.compile(r'reference\s*:\s*cve\s*,\s*(?:CVE-)?(\d{4}-\d{4,})', re.IGNORECASE)
 _TAG_CVE = re.compile(r'\bcve\.(\d{4}-\d{4,})\b', re.IGNORECASE)
 _NAME_CVE = re.compile(r'CVE_(\d{4})_(\d{4,})', re.IGNORECASE)
+
+
+def version_of(engine: str, text: str) -> str:
+    return rule_manager.version({"engine": engine, "code": text})
 
 
 def cves_in(text: str, *forms: Pattern) -> Set[str]:
@@ -87,9 +92,10 @@ def collect_sigma(index: Dict[str, List[Dict]]) -> Set[str]:
                 if not cves:
                     continue
                 path = member.name.split("/", 1)[1] if "/" in member.name else member.name
+                ver = version_of("sigma", text)
                 for cve in cves:
                     _add(index, cve, rule_license.apply({
-                        "engine": "sigma", "source": "SigmaHQ", "path": path,
+                        "engine": "sigma", "source": "SigmaHQ", "path": path, "ver": ver,
                         "url": f"https://github.com/SigmaHQ/sigma/blob/master/{path}"}))
                     n += 1
     except tarfile.TarError as e:
@@ -118,9 +124,10 @@ def collect_splunk(index: Dict[str, List[Dict]]) -> Set[str]:
                 if not cves:
                     continue
                 path = member.name.split("/", 1)[1] if "/" in member.name else member.name
+                ver = version_of("splunk", text)
                 for cve in cves:
                     _add(index, cve, rule_license.apply({
-                        "engine": "splunk", "source": "Splunk ESCU", "path": path,
+                        "engine": "splunk", "source": "Splunk ESCU", "path": path, "ver": ver,
                         "url": f"https://github.com/splunk/security_content/blob/develop/{path}"}))
                     n += 1
     except tarfile.TarError as e:

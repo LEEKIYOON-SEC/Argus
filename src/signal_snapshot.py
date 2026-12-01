@@ -134,6 +134,11 @@ class Diff:
     source: Source
     added: List[str]
     known: Set[str] = field(default_factory=set)
+    pending: int = 0
+
+
+    def bulk(self, over: int) -> bool:
+        return self.pending > over
 
 
 def sweep(store, cap: int, fast_only: bool = False,
@@ -176,7 +181,7 @@ def _sweep_one(store, source: Source, cap: int) -> Optional[Diff]:
         picked = _ordered(source, pending)[:cap]
         logger.info(f"[{source.label}] 스냅샷 최초 기록 {len(known):,}건 · 바로 판정할 것 {len(pending):,}건 "
                     f"(이번 {len(picked)}건, 나머지는 다음 실행)")
-        return Diff(source=source, added=picked, known=known)
+        return Diff(source=source, added=picked, known=known, pending=len(pending))
 
     if stored_digest == new_digest:
         logger.debug(f"[{source.label}] 변화 없음 (digest 일치)")
@@ -199,7 +204,7 @@ def _sweep_one(store, source: Source, cap: int) -> Optional[Diff]:
                        f"— 나머지는 다음 실행이 이어받는다")
     logger.info(f"🚨 [{source.label}] 신규 {len(picked)}건: {picked[:5]}"
                 f"{' …' if len(picked) > 5 else ''}")
-    return Diff(source=source, added=picked, known=known)
+    return Diff(source=source, added=picked, known=known, pending=len(added))
 
 
 def commit(store, diff: Diff, processed: List[str]) -> None:

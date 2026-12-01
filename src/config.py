@@ -32,6 +32,10 @@ class ArgusConfig:
         ("gemini-3.1-flash-lite", "gemini_31"),
     )
 
+    ALERTS = {
+        "bundle_over": 10,
+    }
+
     ANALYSIS_PARAMS = {
         "temperature": 0.3,
         "top_p": 0.9,
