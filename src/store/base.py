@@ -45,8 +45,7 @@ class Store(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def get_translation_backfill_candidates(self, limit: int = 60,
-                                            offset: int = 0) -> List[Dict]:
+    def get_translation_backfill_candidates(self, limit: int, after: str, rule: int) -> List[Dict]:
         raise NotImplementedError
 
     @abstractmethod

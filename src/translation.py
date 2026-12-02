@@ -194,10 +194,45 @@ def product_of(state: Dict) -> str:
     return ""
 
 
+_TRAILING_WORDS = ("보안", "다수", "여러", "관련")
+
+
+def product_part(title) -> str:
+    t = _one_line(title)
+    if not t.endswith(GENERIC_SUFFIX):
+        return ""
+    core = t[:-len(GENERIC_SUFFIX)].strip()
+    while core:
+        if core.endswith("의"):
+            core = core[:-1].rstrip()
+            continue
+        head, _, last = core.rpartition(" ")
+        if head and last in _TRAILING_WORDS:
+            core = head.rstrip()
+            continue
+        break
+    return core
+
+
+def lead_names(state: Dict, base: str) -> list:
+    names = {base}
+    for a in (state.get("affected") or [])[:3]:
+        if not isinstance(a, dict):
+            continue
+        product = meaningful(a.get("product"))
+        vendor = meaningful(a.get("vendor"))
+        if product:
+            names.add(product)
+            if vendor:
+                names.add(f"{vendor} {product}")
+    names.add(product_of(state))
+    return sorted((_one_line(n) for n in names if _one_line(n)), key=lambda n: (-len(n), n))
+
+
 def make_item(cve_id: str, state: Dict) -> Dict:
     work = title_work(state)
     title = str(state.get("title") or "").strip()
-    return {
+    item = {
         "id": cve_id,
         "key": title_key(state),
         "title": title if meaningful(title) and not is_cve_id_only(title) else "",
@@ -208,6 +243,58 @@ def make_item(cve_id: str, state: Dict) -> Dict:
         "regen": work == "regen",
         "need_desc": needs_desc(state),
     }
+    if work == "regen":
+        base = product_part(state.get("title_ko"))
+        if base:
+            item.update(base=base, title_ko=_one_line(state.get("title_ko")), names=lead_names(state, base))
+    return item
+
+
+def asks_type(item: Dict) -> bool:
+    return bool(item.get("regen") and item.get("base"))
+
+
+TYPE_MAX = 40
+_TYPE_TRIM = " \t\"'`“”‘’.,:;·-–—"
+_NAME_END = ":·,의–—"
+_IDENT = re.compile(r"[\d_./-]")
+
+
+def _strip_lead(text: str, phrase: str) -> Optional[str]:
+    if not phrase or not text.lower().startswith(phrase.lower()):
+        return None
+    rest = text[len(phrase):]
+    if rest and not rest[0].isspace() and rest[0] not in _NAME_END:
+        return None
+    return rest.lstrip(_TYPE_TRIM + "의").strip()
+
+
+def _base_tails(base: str):
+    words = base.split()
+    for k in range(len(words) - 1, 0, -1):
+        tail = " ".join(words[-k:])
+        if k >= 2 or (len(tail) >= 4 and _IDENT.search(tail)):
+            yield tail
+
+
+def compose_title(item: Dict, answer) -> str:
+    base = str(item.get("base") or "")
+    t = _one_line(answer).strip(_TYPE_TRIM)
+    if t.endswith(GENERIC_SUFFIX):
+        t = t[:-len(GENERIC_SUFFIX)].strip(_TYPE_TRIM)
+    for name in item.get("names") or ():
+        rest = _strip_lead(t, name)
+        if rest is not None:
+            t = rest
+            break
+    for tail in _base_tails(base):
+        rest = _strip_lead(t, tail)
+        if rest is not None:
+            t = rest
+            break
+    if not base or not t or len(t) > TYPE_MAX:
+        return ""
+    return f"{base} {t} {GENERIC_SUFFIX}"
 
 
 TITLE_RULES = (
@@ -246,11 +333,53 @@ CVEs:
 {numbered}"""
 
 
+TYPE_RULES = (
+    "Type rules (type_ko):\n"
+    "- Give only the vulnerability type in Korean (e.g., 원격 코드 실행, SQL 인젝션, 인증 우회, XSS, 서비스 거부, 경로 탐색).\n"
+    "- Take it from the Desc and CWE. Do not write product, vendor, component or version names, "
+    "and do not add \"취약점\"."
+)
+
+
+def _type_fields(it: Dict, desc_limit: int) -> str:
+    parts = [f"Title: {_one_line(it.get('title_ko'))}"]
+    if it.get("title"):
+        parts.append(f"Original: {_one_line(it['title'])}")
+    if it.get("cwe"):
+        parts.append(f"CWE: {it['cwe']}")
+    parts.append(f"Desc: {_one_line(it.get('description'))[:desc_limit]}")
+    if it.get("need_desc"):
+        parts.append("Desc needed")
+    return " / ".join(parts)
+
+
+def type_prompt(chunk) -> str:
+    numbered = "\n".join(f"{n}. {_type_fields(it, 500)}" for n, it in enumerate(chunk, 1))
+    desc_rule = ("- desc_ko: only where the line ends with \"Desc needed\", summarize the Description into Korean "
+                 "(max 2 short lines); otherwise \"\".\n" if any(it.get("need_desc") for it in chunk) else "")
+    return f"""You are a translator that outputs ONLY valid JSON. No markdown, no code fences, no commentary.
+Each numbered CVE below has a Korean title that names the product but not the kind of vulnerability.
+For EACH, give the vulnerability type in Korean.
+{TYPE_RULES}
+{desc_rule}Keep technical terms in English or Korean transliteration (e.g., "버퍼 오버플로우", "SQL 인젝션") — do NOT translate them literally.
+Output EXACTLY one JSON array with {len(chunk)} objects in the same order, and nothing else:
+[{{"n":1,"type_ko":"...","desc_ko":"..."}}{',...' if len(chunk) > 1 else ''}]
+
+CVEs:
+{numbered}"""
+
+
+def prompt_for(chunk) -> Tuple[str, str]:
+    if chunk and all(asks_type(it) for it in chunk):
+        return type_prompt(chunk), "type_ko"
+    return batch_prompt(chunk), "title_ko"
+
+
 _FENCE = re.compile(r"```(?:json)?")
 _NUM = re.compile(r"\s*(\d+)")
 
 
-def _answer_objects(text: str) -> list:
+def _answer_objects(text: str, keys=("title_ko", "desc_ko")) -> list:
     text = _FENCE.sub("", text or "").strip()
     try:
         whole = json.loads(text)
@@ -268,7 +397,7 @@ def _answer_objects(text: str) -> list:
         except ValueError:
             i = text.find("{", i + 1)
             continue
-        if isinstance(obj, dict) and ("title_ko" in obj or "desc_ko" in obj):
+        if isinstance(obj, dict) and any(k in obj for k in keys):
             found.append(obj)
             i = text.find("{", end)
         else:
@@ -276,8 +405,9 @@ def _answer_objects(text: str) -> list:
     return found
 
 
-def parse_batch_answer(text: str, size: int) -> Dict[int, Tuple[str, str]]:
-    objs = _answer_objects(text)
+def parse_batch_answer(text: str, size: int, key: str = "title_ko") -> Dict[int, Tuple[str, str]]:
+    keys = tuple(dict.fromkeys((key, "title_ko", "desc_ko")))
+    objs = _answer_objects(text, keys)
     nums = []
     for o in objs:
         m = _NUM.match(str(o.get("n", "")))
@@ -293,7 +423,7 @@ def parse_batch_answer(text: str, size: int) -> Dict[int, Tuple[str, str]]:
     for n, o in zip(nums, objs):
         if n is None or not 1 <= n <= size or n in out:
             continue
-        title = str(o.get("title_ko") or "").strip()
+        title = str(o.get(key) or o.get("title_ko") or "").strip()
         desc = str(o.get("desc_ko") or "").strip()
         if title or desc:
             out[n] = (title, desc)
@@ -302,6 +432,8 @@ def parse_batch_answer(text: str, size: int) -> Dict[int, Tuple[str, str]]:
 
 def review(item: Dict, answer: Tuple[str, str]) -> Dict:
     title_new = str(answer[0] or "").strip()
+    if asks_type(item):
+        title_new = compose_title(item, title_new)
     desc_new = str(answer[1] or "").strip()
     patch: Dict = {"ko_rule": TITLE_RULE}
     unusable = False
