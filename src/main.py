@@ -236,10 +236,10 @@ _gemini_error_kind = gemini_error_kind
 _TR_LOCK = threading.Lock()
 _TR_STATS: Dict[str, int] = {}
 _TR_LABELS = [("en_rpd", "일일한도"), ("en_rate", "분당한도"), ("en_transient", "서버오류"),
-              ("en_deadline", "시간초과"), ("en_parse", "답 형식 깨짐"), ("en_missing", "답에서 빠짐"),
-              ("en_other", "기타")]
+              ("en_deadline", "시간초과"), ("en_parse", "답 형식 깨짐"), ("en_empty", "빈 답"),
+              ("en_missing", "답에서 빠짐"), ("en_other", "기타")]
 _TR_REASON_KEY = {"skip": "en_rpd", "rate": "en_rate", "transient": "en_transient",
-                  "other": "en_other"}
+                  "empty": "en_empty", "other": "en_other"}
 
 
 def _tr_bump(key: str, n: int = 1) -> None:
@@ -281,7 +281,7 @@ def generate_korean_summaries_batch(items: List[Dict],
                 f"(배치 {batch_size}건, 동시 {concurrency}콜)")
     started = time.time()
     lock = threading.Lock()
-    state = {"done": 0, "deadline_warned": False, "broken": 0, "partial": 0}
+    state = {"done": 0, "deadline_warned": False, "broken": 0, "partial": 0, "empty": 0}
 
 
     def _do_chunk(chunk: List[Dict]) -> Dict[str, Tuple[str, str]]:
@@ -308,6 +308,9 @@ def generate_korean_summaries_batch(items: List[Dict],
                     state["broken"] += 1
                 _tr_bump("en_parse", len(chunk))
             else:
+                if reason == "empty":
+                    with lock:
+                        state["empty"] += 1
                 _tr_bump(_TR_REASON_KEY.get(reason, "en_other"), len(chunk))
         except Exception as e:
             logger.warning(f"번역 청크 실패 — 다음 회차가 다시 보낸다: {e}")
@@ -323,11 +326,58 @@ def generate_korean_summaries_batch(items: List[Dict],
         for out in ex.map(_do_chunk, chunks):
             results.update(out)
 
-    if state["broken"] or state["partial"]:
-        logger.info(f"번역: 답을 읽지 못한 묶음 {state['broken']}개 · 일부만 읽은 묶음 {state['partial']}개 — "
-                    f"못 읽은 항목은 다음 회차가 다시 보낸다")
+    if state["broken"] or state["partial"] or state["empty"]:
+        logger.info(f"번역: 답을 읽지 못한 묶음 {state['broken']}개 · 빈 답 묶음 {state['empty']}개 · "
+                    f"일부만 읽은 묶음 {state['partial']}개 — 못 읽은 항목은 다음 회차가 다시 보낸다")
     _log_translation_summary()
     return results
+
+
+def _enum_name(value) -> str:
+    if value is None or value == "":
+        return "-"
+    return str(getattr(value, "name", None) or value)
+
+
+def _empty_reply_detail(response) -> str:
+    out = []
+    feedback = getattr(response, "prompt_feedback", None)
+    block = getattr(feedback, "block_reason", None) if feedback is not None else None
+    if block is not None:
+        msg = getattr(feedback, "block_reason_message", None)
+        out.append(f"입력 차단 {_enum_name(block)}" + (f"({msg})" if msg else ""))
+    candidates = list(getattr(response, "candidates", None) or [])
+    out.append(f"후보 {len(candidates)}개")
+    if candidates:
+        cand = candidates[0]
+        finish = f"끝난 이유 {_enum_name(getattr(cand, 'finish_reason', None))}"
+        finish_msg = getattr(cand, "finish_message", None)
+        out.append(finish + (f"({finish_msg})" if finish_msg else ""))
+        blocked = [_enum_name(getattr(r, "category", None))
+                   for r in (getattr(cand, "safety_ratings", None) or []) if getattr(r, "blocked", False)]
+        if blocked:
+            out.append("안전 차단 " + ",".join(blocked))
+        kinds: Dict[str, int] = {}
+        for part in (getattr(getattr(cand, "content", None), "parts", None) or []):
+            if getattr(part, "thought", False):
+                kind = "생각"
+            elif getattr(part, "text", None):
+                kind = "글"
+            elif getattr(part, "function_call", None) is not None:
+                kind = "함수 호출"
+            else:
+                kind = "그 밖"
+            kinds[kind] = kinds.get(kind, 0) + 1
+        out.append("조각 " + (" · ".join(f"{k} {n}" for k, n in kinds.items()) or "없음"))
+    usage = getattr(response, "usage_metadata", None)
+    if usage is not None:
+        counts = []
+        for label, key in (("입력", "prompt_token_count"), ("출력", "candidates_token_count"),
+                           ("생각", "thoughts_token_count")):
+            value = getattr(usage, key, None)
+            counts.append(f"{label} {value if value is not None else '-'}")
+        out.append("토큰 " + " · ".join(counts))
+    return " · ".join(out)
 
 
 def _translate_chunk(chunk: List[Dict],
@@ -372,6 +422,9 @@ def _translate_chunk_with(chunk: List[Dict], prompt: str, model: str, limiter_ke
             rate_limit_manager.record_call(limiter_key, tokens_used=tokens)
 
             text = response.text or ""
+            if not text.strip():
+                logger.warning(f"일괄 번역 빈 답({model}): {_empty_reply_detail(response)}")
+                return None, "empty"
             answers = translation.parse_batch_answer(text, len(chunk), answer_key)
             out = {chunk[n - 1]['id']: answer for n, answer in answers.items()}
             if not out:
