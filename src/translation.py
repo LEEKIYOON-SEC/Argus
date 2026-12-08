@@ -150,6 +150,10 @@ def _cwe_tables() -> Tuple[Dict[str, str], Dict[str, str], Dict[str, int]]:
     return _cwe_cache
 
 
+def cwe_official(cwe_id: str) -> str:
+    return _cwe_tables()[1].get(cwe_id, "")
+
+
 def cwe_label(cwe_id: str) -> str:
     gloss, official, _ = _cwe_tables()
     if cwe_id in gloss:

@@ -60,6 +60,8 @@ class ArgusConfig:
         "translation_regen_per_run": 60,
 
         "analysis_per_run": 100,
+        "analysis_refresh_per_run": 20,
+        "analysis_refresh_reserve": 300,
         "max_rule_recheck": 400,
         "max_rule_refresh": 400,
 

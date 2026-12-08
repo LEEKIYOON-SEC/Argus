@@ -11,6 +11,7 @@ from google import genai
 from google.genai import types
 
 import ai_provenance
+import analysis_check
 import enrichment_sources
 import feed
 import package_index
@@ -333,6 +334,49 @@ def generate_korean_summaries_batch(items: List[Dict],
     return results
 
 
+def _thinking_off():
+    try:
+        return types.ThinkingConfig(thinking_level="minimal")
+    except Exception as e:
+        logger.warning(f"번역: 생각 끄기 설정을 만들지 못했다 — 설정 없이 보낸다: {e}")
+        return None
+
+
+_TR_THINKING = _thinking_off()
+
+
+def _translation_config():
+    extra = {"thinking_config": _TR_THINKING} if _TR_THINKING is not None else {}
+    return types.GenerateContentConfig(
+        max_output_tokens=3072,
+        temperature=0.3,
+        safety_settings=[types.SafetySetting(
+            category="HARM_CATEGORY_DANGEROUS_CONTENT",
+            threshold="BLOCK_NONE"
+        )],
+        automatic_function_calling=_NO_AFC,
+        **extra,
+    )
+
+
+def _thinking_refused(msg: str) -> bool:
+    return ("400" in msg or "INVALID_ARGUMENT" in msg) and "thinking" in msg.lower()
+
+
+def _generate_translation(client, model: str, prompt: str, limiter_key: str):
+    global _TR_THINKING
+    try:
+        return client.models.generate_content(model=model, contents=prompt, config=_translation_config())
+    except Exception as e:
+        if _TR_THINKING is None or not _thinking_refused(str(e)):
+            raise
+        logger.warning(f"번역: {model} 이 생각 끄기(thinking_level=minimal)를 받지 않는다 — 이번 실행은 설정 없이 보낸다: {e}")
+        _TR_THINKING = None
+        if not rate_limit_manager.check_and_wait(limiter_key):
+            raise
+        return client.models.generate_content(model=model, contents=prompt, config=_translation_config())
+
+
 def _enum_name(value) -> str:
     if value is None or value == "":
         return "-"
@@ -402,19 +446,7 @@ def _translate_chunk_with(chunk: List[Dict], prompt: str, model: str, limiter_ke
             client = _gemini()
             if not rate_limit_manager.check_and_wait(limiter_key):
                 return None, "skip"
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=3072,
-                    temperature=0.3,
-                    safety_settings=[types.SafetySetting(
-                        category="HARM_CATEGORY_DANGEROUS_CONTENT",
-                        threshold="BLOCK_NONE"
-                    )],
-                    automatic_function_calling=_NO_AFC,
-                )
-            )
+            response = _generate_translation(client, model, prompt, limiter_key)
             tokens = 0
             usage = getattr(response, "usage_metadata", None)
             if usage is not None:
@@ -607,6 +639,42 @@ def check_for_official_rules(db: Store, notifier: SlackNotifier,
         logger.error(f"공식 룰 체크 프로세스 실패: {e}")
 
 
+def _report_state(row: Dict) -> Dict:
+    state = row.get('last_alert_state') or {}
+    state.setdefault('id', row['id'])
+    state.setdefault('cvss', row.get('cvss_score') or 0.0)
+    state.setdefault('epss', row.get('epss_score') or 0.0)
+    state.setdefault('is_kev', bool(row.get('is_kev')))
+    state.setdefault('references', [])
+    state.setdefault('description', 'N/A')
+    state.setdefault('title', row['id'])
+    state.setdefault('title_ko', state.get('title') or row['id'])
+    return state
+
+
+def _report_reason(state: Dict) -> str:
+    return " · ".join(
+        risk.TRIGGERS[k].label for k in (state.get('fired_triggers') or [])
+        if k in risk.TRIGGERS) or "고위험 판정"
+
+
+def _store_report(db: Store, cve_id: str, analysis: Dict, rules_info: Optional[Dict], label: str) -> bool:
+    try:
+        now_state = (db.get_cve(cve_id) or {}).get('last_alert_state')
+    except Exception as e:
+        logger.warning(f"{cve_id} 분석 저장 전 상태를 다시 읽지 못했다({e}) — 읽은 상태 그대로 저장한다")
+        now_state = None
+    if isinstance(now_state, dict) and analysis_check.is_outdated(analysis, risk.evaluate(now_state).triggers, ()):
+        analysis = {**analysis, "stale": True}
+        logger.info(f"{cve_id} 분석하는 사이 근거가 새로 생겼다 — 다음 회차에 다시 만든다")
+    payload = {"id": cve_id, "patch": {"analysis": analysis}}
+    if rules_info:
+        payload["has_official_rules"] = rules_info.get('has_official', False)
+        payload["rules_snapshot"] = rules_info.get('rules')
+        payload["last_rule_check_at"] = datetime.datetime.now(KST).isoformat()
+    return bool(db.patch_states([payload], label))
+
+
 def backfill_reports(db: Store, deadline_ts: float, limit: int = 0) -> int:
     if all(rate_limit_manager.is_rpd_exhausted(key)
            for _model, key in config.ANALYSIS_MODELS):
@@ -627,33 +695,74 @@ def backfill_reports(db: Store, deadline_ts: float, limit: int = 0) -> int:
         if time.time() > deadline_ts:
             logger.warning("⏰ 시간 예산 도달 — 리포트 보강 중단 (다음 실행 이어받음)")
             break
-        state = row.get('last_alert_state') or {}
-        state.setdefault('id', row['id'])
-        state.setdefault('cvss', row.get('cvss_score') or 0.0)
-        state.setdefault('epss', row.get('epss_score') or 0.0)
-        state.setdefault('is_kev', bool(row.get('is_kev')))
-        state.setdefault('references', [])
-        state.setdefault('description', 'N/A')
-        state.setdefault('title', row['id'])
-        state.setdefault('title_ko', state.get('title') or row['id'])
-        reason = " · ".join(
-            risk.TRIGGERS[k].label for k in (state.get('fired_triggers') or [])
-            if k in risk.TRIGGERS) or "고위험 판정"
+        state = _report_state(row)
         try:
-            analysis, rules_info = make_analysis(state, reason)
+            analysis, rules_info = make_analysis(state, _report_reason(state))
         except Exception as e:
             logger.error(f"{row['id']} 분석 실패: {e}")
             continue
         if not analysis:
             continue
-        payload = {"id": row['id'], "patch": {"analysis": analysis}}
-        if rules_info:
-            payload["has_official_rules"] = rules_info.get('has_official', False)
-            payload["rules_snapshot"] = rules_info.get('rules')
-            payload["last_rule_check_at"] = datetime.datetime.now(KST).isoformat()
-        if db.patch_states([payload], "리포트"):
+        if _store_report(db, row['id'], analysis, rules_info, "리포트"):
             made += 1
     logger.info(f"📝 리포트 보강 완료: {made}/{len(rows)}건")
+    if made:
+        db.request_full_export()
+    return made
+
+
+_REFRESH_COUNT_CAP = 1000
+
+
+def refresh_reports(db: Store, deadline_ts: float) -> int:
+    perf = config.PERFORMANCE
+    headroom = sum(rate_limit_manager.daily_headroom(key) for _model, key in config.ANALYSIS_MODELS)
+    room = min(perf["analysis_refresh_per_run"], headroom - perf["analysis_refresh_reserve"])
+    if room <= 0:
+        logger.info(f"📝 분석 다시 만들기: 하루 한도 남은 {headroom}회 — 새 알림 몫"
+                    f"({perf['analysis_refresh_reserve']}회)만 남아 이번 회차는 쉰다")
+        return 0
+    cap = _REFRESH_COUNT_CAP
+    try:
+        rows = db.get_analysis_refresh_candidates(limit=room, rule=analysis_check.ANALYSIS_RULE)
+        left = db.count_analysis_refresh(analysis_check.ANALYSIS_RULE, cap=cap) if rows else {}
+    except Exception as e:
+        logger.warning(f"분석 다시 만들기 대상을 읽지 못했다 — 이번 회차는 쉰다: {e}")
+        return 0
+    if not rows:
+        logger.info("📝 분석 다시 만들기: 대상 없음")
+        return 0
+
+    stale, old = left.get('stale', 0), left.get('old', 0)
+    more = "건 이상" if stale + old >= cap else "건"
+    logger.info(f"📝 분석 다시 만들기 대상 {len(rows)}건 (근거 바뀜 {stale:,}건 · 예전 판 {old:,}{more} 남음)")
+    made = failed_in_row = 0
+    for row in rows:
+        if time.time() > deadline_ts:
+            logger.warning("⏰ 시간 예산 도달 — 분석 다시 만들기 중단 (다음 실행 이어받음)")
+            break
+        if all(rate_limit_manager.is_rpd_exhausted(key) for _model, key in config.ANALYSIS_MODELS):
+            logger.warning("분석 2단 모두 소진 — 분석 다시 만들기 중단 (다음 실행 이어받음)")
+            break
+        state = _report_state(row)
+        old_analysis = state.get('analysis') if isinstance(state.get('analysis'), dict) else {}
+        try:
+            analysis, rules_info = make_analysis(state, _report_reason(state))
+        except Exception as e:
+            logger.error(f"{row['id']} 분석 다시 만들기 실패: {e}")
+            analysis, rules_info = None, None
+        if analysis and _store_report(db, row['id'], analysis, rules_info, "분석 다시 만들기"):
+            made += 1
+            failed_in_row = 0
+            continue
+        failed_in_row += 1
+        tries = int(old_analysis.get('refresh_failed') or 0) + 1
+        db.patch_states([{"id": row['id'], "patch": {"analysis": {**old_analysis, "refresh_failed": tries}}}],
+                        "분석 다시 만들기 실패 기록")
+        if failed_in_row >= 3:
+            logger.warning("분석 다시 만들기가 잇달아 3건 실패 — 이번 회차는 멈춘다 (모델 · 한도 문제로 본다)")
+            break
+    logger.info(f"📝 분석 다시 만들기 완료: {made}/{len(rows)}건")
     if made:
         db.request_full_export()
     return made
@@ -730,6 +839,7 @@ def _main() -> None:
     pipeline.flush_digest(db, notifier, _dashboard_url())
 
     backfill_reports(db, deadline)
+    refresh_reports(db, deadline)
 
     translate_tracked(db, deadline)
 

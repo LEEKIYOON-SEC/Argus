@@ -1,0 +1,305 @@
+import json
+import os
+import re
+import threading
+from collections import Counter
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from logger import logger
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
+
+ANALYSIS_RULE = 2
+EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
+EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
+MAX_STEPS = 4
+MAX_MITIGATION = 5
+_MAX_STEP_TEXT = 300
+_MAX_EXPLOITATION = 300
+
+TACTIC_KO = {
+    "reconnaissance": "정찰", "resource-development": "자원 개발", "initial-access": "초기 접근",
+    "execution": "실행", "persistence": "지속성", "privilege-escalation": "권한 상승",
+    "stealth": "은닉", "defense-impairment": "방어 무력화", "credential-access": "자격 증명 접근",
+    "discovery": "탐색", "lateral-movement": "측면 이동", "collection": "수집",
+    "command-and-control": "명령 및 제어", "exfiltration": "유출", "impact": "영향",
+}
+_TACTIC_ALIAS = {
+    "defense evasion": ("stealth", "defense-impairment"),
+    "방어 회피": ("stealth", "defense-impairment"),
+    "방어 우회": ("stealth", "defense-impairment"),
+    "c2": ("command-and-control",),
+    "command & control": ("command-and-control",),
+    "발견": ("discovery",),
+    "지속": ("persistence",),
+    "최초 접근": ("initial-access",),
+    "초기 침투": ("initial-access",),
+    "권한 확대": ("privilege-escalation",),
+    "자격 증명 탈취": ("credential-access",),
+    "데이터 유출": ("exfiltration",),
+    "내부 확산": ("lateral-movement",),
+    "수평 이동": ("lateral-movement",),
+}
+
+_ID = re.compile(r"T\d{4}(?:\.\d{3})?")
+_INFERRED = "[추정]"
+_SPACES = re.compile(r"\s+")
+_URL = re.compile(r"https?://\S+")
+_VERSION = re.compile(r"(?<![A-Za-z0-9.])[vV]?\d+(?:\.\d+)+(?:[-+~][0-9A-Za-z.+~]*[0-9A-Za-z])?(?:\.[xX*](?![A-Za-z0-9]))?")
+_PLAIN_VERSION = re.compile(r"\d+(?:\.\d+)+")
+_VERSION_WORDS = re.compile(r"버전|version|이상|이후|이전|미만|업데이트|업그레이드|패치|release|릴리스", re.IGNORECASE)
+
+_table: Optional[Dict] = None
+_lock = threading.Lock()
+
+
+class AttackTable:
+
+    def __init__(self, data: Dict):
+        self.version = str(data.get("version") or "")
+        self.tactics: Dict[str, str] = dict(data.get("tactics") or {})
+        self.techniques: Dict[str, Dict] = dict(data.get("techniques") or {})
+        self.replaced: Dict[str, str] = dict(data.get("replaced") or {})
+        self.retired = frozenset(data.get("retired") or [])
+        self._by_name = {name.lower(): short for short, name in self.tactics.items()}
+
+    def display_name(self, tid: str) -> str:
+        name = self.techniques[tid]["name"]
+        parent = tid.split(".")[0]
+        if parent != tid and parent in self.techniques:
+            return f"{self.techniques[parent]['name']}: {name}"
+        return name
+
+    def tactic_of(self, label: str) -> Tuple[str, ...]:
+        text = _SPACES.sub(" ", str(label or "").replace("*", "").replace("_", " ")).strip()
+        if not text:
+            return ()
+        found = self._one(text)
+        if found:
+            return found
+        inner = re.findall(r"\(([^()]+)\)", text)
+        outer = re.sub(r"\([^()]*\)", " ", text).strip()
+        for part in inner + [outer]:
+            found = self._one(part.strip())
+            if found:
+                return found
+        return ()
+
+    def _one(self, text: str) -> Tuple[str, ...]:
+        low = text.lower().strip(" .:-–")
+        if low in self._by_name:
+            return (self._by_name[low],)
+        if low.replace(" ", "-") in self.tactics:
+            return (low.replace(" ", "-"),)
+        if low in _TACTIC_ALIAS:
+            return tuple(t for t in _TACTIC_ALIAS[low] if t in self.tactics)
+        flat = low.replace(" ", "")
+        for short, ko in TACTIC_KO.items():
+            if ko.replace(" ", "") == flat and short in self.tactics:
+                return (short,)
+        for alias, shorts in _TACTIC_ALIAS.items():
+            if alias.replace(" ", "") == flat:
+                return tuple(t for t in shorts if t in self.tactics)
+        return ()
+
+
+def table() -> Optional[AttackTable]:
+    global _table
+    if _table is not None:
+        return _table
+    with _lock:
+        if _table is None:
+            try:
+                with open(ATTACK_PATH, encoding="utf-8") as f:
+                    data = json.load(f)
+                t = AttackTable(data)
+                if not t.techniques or not t.tactics:
+                    raise ValueError("기법 · 전술이 비었다")
+                _table = t
+            except (OSError, ValueError) as e:
+                logger.error(f"ATT&CK 표를 읽지 못했다({ATTACK_PATH}): {e}")
+                return None
+    return _table
+
+
+def tactic_label(t: AttackTable, shorts: Iterable[str]) -> str:
+    shorts = [s for s in shorts if s in t.tactics]
+    return " · ".join(f"{TACTIC_KO.get(s, s)}({t.tactics[s]})" for s in shorts)
+
+
+def _clean(value, cap: int = 600) -> str:
+    text = _SPACES.sub(" ", str(value or "")).strip()
+    return text[:cap].rstrip() if len(text) > cap else text
+
+
+def check_steps(steps, t: AttackTable, stats: Counter) -> List[Dict]:
+    out: List[Dict] = []
+    for step in steps if isinstance(steps, list) else []:
+        if len(out) >= MAX_STEPS:
+            stats["단계 넘침"] += 1
+            continue
+        if not isinstance(step, dict):
+            stats["단계 깨짐"] += 1
+            continue
+        text = _clean(step.get("description"), _MAX_STEP_TEXT)
+        inferred = bool(step.get("inferred")) or _INFERRED in text
+        text = _clean(text.replace(_INFERRED, " ")).rstrip(" .")
+        if not text:
+            stats["단계 깨짐"] += 1
+            continue
+        raw_tactic = _clean(step.get("tactic"), 60)
+        tactics = t.tactic_of(raw_tactic)
+        tid = _resolve(step.get("technique"), t, stats)
+        if tid and not tactics:
+            stats["지움: 모르는 전술"] += 1
+            tid = ""
+        elif tid and not set(t.techniques[tid]["tactics"]) & set(tactics):
+            stats["지움: 전술 어긋남"] += 1
+            tid = ""
+        if tid:
+            stats["기법"] += 1
+            given = _clean(step.get("technique_name"), 120).lower()
+            if given and given not in (t.techniques[tid]["name"].lower(), t.display_name(tid).lower()):
+                stats["이름 고침"] += 1
+            tactics = tuple(s for s in tactics if s in t.techniques[tid]["tactics"])
+        label = tactic_label(t, tactics) or raw_tactic
+        if not label:
+            stats["단계 깨짐"] += 1
+            continue
+        out.append({"label": label, "text": text, "technique": tid, "inferred": inferred})
+    stats["단계"] += len(out)
+    return out
+
+
+def _resolve(raw, t: AttackTable, stats: Counter) -> str:
+    m = _ID.search(str(raw or "").upper())
+    if not m:
+        return ""
+    tid = m.group(0)
+    if tid in t.techniques:
+        return tid
+    if tid in t.replaced and t.replaced[tid] in t.techniques:
+        stats["대체 번호로"] += 1
+        return t.replaced[tid]
+    stats["지움: 폐기 번호" if tid in t.retired else "지움: 없는 번호"] += 1
+    return ""
+
+
+def compose_scenario(steps: List[Dict], t: AttackTable, exploitation: str = "") -> str:
+    lines = ["MITRE ATT&CK 기반 공격 흐름:"]
+    if exploitation:
+        lines.append(f"**실제 악용** – {exploitation.rstrip(' .')}.")
+    for s in steps:
+        tail = f" ({s['technique']}: {t.display_name(s['technique'])})" if s["technique"] else ""
+        mark = f" {_INFERRED}" if s["inferred"] else ""
+        lines.append(f"**{s['label']}** – {s['text']}{tail}.{mark}")
+    return "\n".join(lines)
+
+
+def _versions(text: str) -> List[str]:
+    plain = _URL.sub(" ", text)
+    found = []
+    for m in _VERSION.finditer(plain):
+        token = m.group(0)
+        after = plain[m.end():m.end() + 1]
+        if after == "%":
+            continue
+        core = token.lstrip("vV")
+        dotted = core.split("-")[0].split("+")[0].split("~")[0]
+        if dotted.count(".") >= 2 or token[:1] in "vV":
+            found.append(core)
+            continue
+        near = plain[max(0, m.start() - 12):m.end() + 12]
+        if _VERSION_WORDS.search(near) and not re.search(r"CVSS|EPSS", near, re.IGNORECASE):
+            found.append(core)
+    return found
+
+
+def _mentions(known: str, version: str) -> bool:
+    if version[-2:] in (".x", ".*"):
+        return re.search(rf"(?<![0-9.]){re.escape(version[:-2])}\.(?:[0-9]|x|\*)", known) is not None
+    if re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9]|\.[0-9])", known):
+        return True
+    ends = [p for p in re.split(r"[~-]", version) if _PLAIN_VERSION.fullmatch(p)]
+    return len(ends) >= 2 and all(_mentions(known, p) for p in ends)
+
+
+def check_mitigation(items, facts: str, stats: Counter) -> List[str]:
+    known = facts.lower()
+    out: List[str] = []
+    for item in items if isinstance(items, list) else []:
+        text = _clean(item, 300)
+        if not text or text in out:
+            continue
+        missing = [v for v in _versions(text) if not _mentions(known, v.lower())]
+        if missing:
+            stats["대응 방안 지움(없는 버전)"] += 1
+            logger.debug(f"  대응 방안에서 뺌 — 입력에 없는 버전 {missing}: {text[:80]}")
+            continue
+        out.append(text)
+    if len(out) > MAX_MITIGATION:
+        stats["대응 방안 넘침"] += len(out) - MAX_MITIGATION
+        out = out[:MAX_MITIGATION]
+    return out
+
+
+def exploitation_evidence(state: Dict) -> bool:
+    return bool(state.get("is_kev") or state.get("is_vulncheck_kev") or state.get("ssvc_exploitation") == "active")
+
+
+def exploitation_fallback(state: Dict) -> str:
+    parts = []
+    if state.get("is_kev"):
+        due = str(state.get("kev_due_date") or "").strip()
+        part = "CISA KEV 등재" + (f"(미 연방기관 대응 기한 {due})" if due else "")
+        if state.get("is_kev_ransomware"):
+            part += " · 랜섬웨어 캠페인 사용 확인"
+        parts.append(part)
+    if state.get("is_vulncheck_kev"):
+        parts.append("VulnCheck KEV 등재")
+    if state.get("ssvc_exploitation") == "active":
+        parts.append("CISA SSVC 악용 진행(active)")
+    return " · ".join(parts)
+
+
+def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable) -> Tuple[Optional[Dict], Counter]:
+    stats: Counter = Counter()
+    steps = check_steps(raw.get("attack_steps"), t, stats)
+    if not steps:
+        stats["단계 없음"] += 1
+        return None, stats
+    exploitation = ""
+    if exploitation_evidence(state):
+        exploitation = _clean(_clean(raw.get("exploitation"), _MAX_EXPLOITATION).replace(_INFERRED, " "))
+        if not exploitation:
+            stats["악용 현황 채움"] += 1
+            exploitation = exploitation_fallback(state)
+    elif _clean(raw.get("exploitation")):
+        stats["악용 현황 뺌(근거 없음)"] += 1
+    analysis = {
+        "root_cause": _clean(raw.get("root_cause"), 1200),
+        "scenario": compose_scenario(steps, t, exploitation),
+        "impact": _clean(raw.get("impact"), 1200),
+        "mitigation": check_mitigation(raw.get("mitigation"), facts, stats),
+    }
+    return analysis, stats
+
+
+def basis_of(triggers: Iterable[str]) -> List[str]:
+    return sorted(set(triggers) & EVIDENCE_TRIGGERS)
+
+
+def is_outdated(analysis, triggers: Iterable[str], new_triggers: Iterable[str]) -> bool:
+    if not isinstance(analysis, dict):
+        return False
+    basis = analysis.get("basis")
+    if isinstance(basis, list):
+        return bool((set(triggers) & EVIDENCE_TRIGGERS) - set(basis))
+    return bool(set(new_triggers) & EVIDENCE_TRIGGERS)
+
+
+def summary(stats: Counter) -> str:
+    keys = [k for k in stats if k not in ("단계", "기법")]
+    head = f"단계 {stats['단계']} · 기법 {stats['기법']}"
+    return head + (" · " + " · ".join(f"{k} {stats[k]}" for k in sorted(keys)) if keys else "")

@@ -8,6 +8,8 @@
 })(typeof window !== 'undefined' ? window : globalThis, function (LC, CTX) {
   'use strict';
 
+
+
   const URL_LICENSE = {
     cc0Kev: 'https://github.com/cisagov/kev-data/blob/develop/LICENSE',
     cc0Vulnrichment: 'https://github.com/cisagov/vulnrichment/blob/develop/LICENSE',
@@ -36,6 +38,10 @@
     cwe: { provides: ['weakness'], name: 'CWE', provider: 'MITRE', url: 'https://cwe.mitre.org/', kind: 'source',
            role: '취약점 유형(CWE 번호)의 공식 이름 · 추상화 수준', cadence: '수동 (새 판이 나올 때)',
            terms: [{ label: 'CWE 이용약관', url: 'https://cwe.mitre.org/about/termsofuse.html', note: '저작권 표기 · 약관 문구 필요' }] },
+    attack: { provides: ['technique'], name: 'MITRE ATT&CK', provider: 'MITRE', url: 'https://attack.mitre.org/', kind: 'source',
+              role: 'AI 분석 공격 시나리오의 기법 번호 · 공식 이름 · 전술 확인', cadence: '수동 (새 판이 나올 때)',
+              terms: [{ label: 'ATT&CK 이용약관', url: 'https://attack.mitre.org/resources/legal-and-branding/terms-of-use/',
+                        note: '저작권 표기 · 약관 문구 필요' }] },
     'cisa-kev': { provides: ['exploitation', 'ransomware', 'remediation', 'product'], name: 'CISA KEV', provider: 'CISA', url: CTX.URL.kev, kind: 'source',
                   role: '악용 확인 · 랜섬웨어 사용 · 필요 조치 · 미 연방기관 기한', cadence: '매시',
                   terms: [{ label: 'CC0 1.0', url: URL_LICENSE.cc0Kev }] },
@@ -86,7 +92,7 @@
   };
   const SOURCE_ORDER = Object.keys(SOURCES);
   const SOURCE_GROUPS = [
-    { label: '취약점 정보', ids: ['cve-record', 'cwe', 'osv', 'ai-discovery'] },
+    { label: '취약점 정보', ids: ['cve-record', 'cwe', 'attack', 'osv', 'ai-discovery'] },
     { label: '악용 · 위험 신호', ids: ['cisa-kev', 'vulncheck-kev', 'cisa-adp', 'first-epss', 'exploit-db', 'metasploit', 'poc-in-github'] },
     { label: '공개 탐지 룰', ids: ['sigma', 'et-open', 'snort-community', 'splunk', 'yara', 'nuclei'] },
     { label: '제품 수명주기', ids: ['endoflife'] },
@@ -94,7 +100,7 @@
   const PROVIDES_LABEL = { exploitation: '악용 근거', exploit: '공개 익스플로잇', automation: '자동화', ransomware: '랜섬웨어',
                            detection: '탐지', remediation: '조치', lifecycle: '수명주기', severity: '심각도(CVSS)',
                            probability: '악용 확률(EPSS)', product: '영향 제품', text: '제목 · 설명', discovery: 'AI 발견',
-                           weakness: '취약점 유형',
+                           weakness: '취약점 유형', technique: '공격 기법',
                            derived: 'Argus 계산' };
 
 
@@ -130,14 +136,15 @@
 
   const ORIGIN = ['ai', 'argus', 'source'];
   function factsFor(file, id) {
-    if (!file || file.schema !== 1) return undefined;   
+    if (!file || file.schema !== 1) return undefined;
     const f = (file.facts || {})[id];
-    if (!f) return null;                                  
+    if (!f) return null;
     const o = Array.isArray(f.o) ? f.o : [];
     return { title: f.t || null, description: f.d || null, assigner: f.a || null,
              titleOrigin: ORIGIN.includes(o[0]) ? o[0] : null, descOrigin: ORIGIN.includes(o[1]) ? o[1] : null,
              productSources: (f.p || []).map(p => ({ vendor: p[0], product: p[1], source: p[2] })) };
   }
+
 
   const versionLike = v => { const t = String(v || ''); return /^\d/.test(t) && !/^[0-9a-f]{7,40}$/i.test(t); };
   function rangesOf(versions) {
@@ -158,6 +165,7 @@
   const normKey = (vendor, product) => `${LC.normPart(vendor)}:${LC.normPart(product)}`;
   const sameProduct = (a, b) => String(a.vendor || '').trim().toLowerCase() === String(b.vendor || '').trim().toLowerCase()
     && String(a.product || '').trim().toLowerCase() === String(b.product || '').trim().toLowerCase();
+
 
   function buildEntities(cve, deps) {
     const d = deps || {};

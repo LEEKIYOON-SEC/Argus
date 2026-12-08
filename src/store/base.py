@@ -65,6 +65,14 @@ class Store(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def get_analysis_refresh_candidates(self, limit: int, rule: int) -> List[Dict]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def count_analysis_refresh(self, rule: int, cap: int = 1000) -> Dict[str, int]:
+        raise NotImplementedError
+
+    @abstractmethod
     def get_rule_recheck_candidates(self, limit: int = 10) -> List[Dict]:
         raise NotImplementedError
 
