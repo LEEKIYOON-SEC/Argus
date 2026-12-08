@@ -675,10 +675,20 @@ def _store_report(db: Store, cve_id: str, analysis: Dict, rules_info: Optional[D
     return bool(db.patch_states([payload], label))
 
 
+def _attack_table_missing(what: str) -> bool:
+    if analysis_check.table() is not None:
+        return False
+    logger.error(f"ATT&CK 표({analysis_check.ATTACK_PATH})가 없어 AI 분석을 만들 수 없다 — {what}을 건너뛴다. "
+                 f"저장소 루트의 data/attack_techniques.json 이 있는지 확인한다")
+    return True
+
+
 def backfill_reports(db: Store, deadline_ts: float, limit: int = 0) -> int:
     if all(rate_limit_manager.is_rpd_exhausted(key)
            for _model, key in config.ANALYSIS_MODELS):
         logger.warning("분석 2단 모두 소진 → 리포트 보강 생략 (다음 실행 재시도)")
+        return 0
+    if _attack_table_missing("리포트 보강"):
         return 0
 
     limit = limit or config.PERFORMANCE["analysis_per_run"]
@@ -715,6 +725,8 @@ _REFRESH_COUNT_CAP = 1000
 
 
 def refresh_reports(db: Store, deadline_ts: float) -> int:
+    if _attack_table_missing("분석 다시 만들기"):
+        return 0
     perf = config.PERFORMANCE
     headroom = sum(rate_limit_manager.daily_headroom(key) for _model, key in config.ANALYSIS_MODELS)
     room = min(perf["analysis_refresh_per_run"], headroom - perf["analysis_refresh_reserve"])
