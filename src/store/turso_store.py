@@ -12,7 +12,7 @@ import turso_schema
 from fields import meaningful
 from logger import logger
 
-from .base import Store, StoreError
+from .base import SITE_DAYS, Store, StoreError
 
 _JSON_COLS = ("last_alert_state", "rules_snapshot")
 _COLS = ("id", "cvss_score", "epss_score", "is_kev", "last_alert_state",
@@ -330,19 +330,19 @@ class TursoStore(Store):
             "AND tier IN ('T0', 'T1') GROUP BY tier")
         return {t: n for t, n in rows}
 
-    _REFRESH_WHERE = "analysis_rule < ? AND +tier IN ('T0', 'T1')"
+    _REFRESH_WHERE = "analysis_rule < ? AND +tier IN ('T0', 'T1') AND +updated_at >= ?"
 
-    def get_analysis_refresh_candidates(self, limit: int, rule: int) -> List[Dict]:
+    def get_analysis_refresh_candidates(self, limit: int, rule: int, days: int = SITE_DAYS) -> List[Dict]:
         cols = ("id", "cvss_score", "epss_score", "is_kev", "last_alert_state", "updated_at")
         rows = self._query(
             f"SELECT {', '.join(cols)} FROM cves WHERE {self._REFRESH_WHERE} "
-            "ORDER BY analysis_rule, is_kev DESC, tier LIMIT ?", (rule, limit))
+            "ORDER BY analysis_rule, is_kev DESC, tier LIMIT ?", (rule, _days_ago(days), limit))
         return [self._row(r, cols) for r in rows]
 
-    def count_analysis_refresh(self, rule: int, cap: int = 1000) -> Dict[str, int]:
+    def count_analysis_refresh(self, rule: int, cap: int = 1000, days: int = SITE_DAYS) -> Dict[str, int]:
         rows = self._query(
             f"SELECT analysis_rule, count(*) FROM (SELECT analysis_rule FROM cves WHERE {self._REFRESH_WHERE} "
-            "ORDER BY analysis_rule LIMIT ?) GROUP BY analysis_rule", (rule, cap))
+            "ORDER BY analysis_rule LIMIT ?) GROUP BY analysis_rule", (rule, _days_ago(days), cap))
         out = {"stale": 0, "old": 0}
         for level, n in rows:
             out["stale" if level == 0 else "old"] += n
@@ -484,7 +484,7 @@ class TursoStore(Store):
     _EXPORT_COLS = ("id", "cvss_score", "epss_score", "is_kev", "has_official_rules",
                     "last_alert_at", "last_alert_state", "rules_snapshot", "updated_at")
 
-    def export_rows(self, since: Optional[str], days: int = 90) -> List[Dict]:
+    def export_rows(self, since: Optional[str], days: int = SITE_DAYS) -> List[Dict]:
         cutoff = since or _days_ago(days)
         rows = self._query(
             f"SELECT {', '.join(self._EXPORT_COLS)} FROM cves "
@@ -492,7 +492,7 @@ class TursoStore(Store):
             (cutoff,))
         return [self._row(r, self._EXPORT_COLS) for r in rows]
 
-    def live_ids(self, days: int = 90) -> Set[str]:
+    def live_ids(self, days: int = SITE_DAYS) -> Set[str]:
         rows = self._query(
             "SELECT id FROM cves WHERE last_alert_state IS NOT NULL AND updated_at >= ?",
             (_days_ago(days),))

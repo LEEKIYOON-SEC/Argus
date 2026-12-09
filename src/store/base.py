@@ -1,6 +1,8 @@
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Set, Tuple
 
+SITE_DAYS = 90
+
 
 class StoreError(Exception):
     pass
@@ -65,11 +67,11 @@ class Store(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def get_analysis_refresh_candidates(self, limit: int, rule: int) -> List[Dict]:
+    def get_analysis_refresh_candidates(self, limit: int, rule: int, days: int = SITE_DAYS) -> List[Dict]:
         raise NotImplementedError
 
     @abstractmethod
-    def count_analysis_refresh(self, rule: int, cap: int = 1000) -> Dict[str, int]:
+    def count_analysis_refresh(self, rule: int, cap: int = 1000, days: int = SITE_DAYS) -> Dict[str, int]:
         raise NotImplementedError
 
     @abstractmethod
@@ -117,11 +119,11 @@ class Store(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def export_rows(self, since: Optional[str], days: int = 90) -> List[Dict]:
+    def export_rows(self, since: Optional[str], days: int = SITE_DAYS) -> List[Dict]:
         raise NotImplementedError
 
     @abstractmethod
-    def live_ids(self, days: int = 90) -> Set[str]:
+    def live_ids(self, days: int = SITE_DAYS) -> Set[str]:
         raise NotImplementedError
 
     @abstractmethod

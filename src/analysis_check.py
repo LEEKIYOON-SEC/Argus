@@ -10,7 +10,7 @@ from logger import logger
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
 
-ANALYSIS_RULE = 3
+ANALYSIS_RULE = 4
 EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
 EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
 MAX_STEPS = 4
@@ -73,6 +73,11 @@ _EN_DUE_DATE = re.compile(r"(?:미국?\s*연방\s*(?:정부\s*)?기관의?\s+)?"
                           r"(?:CISA\s+KEV\s+)?(?:U\.?S\.?\s+)?(?:federal\s+)?remediation\s+due\s+date"
                           r"(\s*\(\s*\d{4}-\d{2}-\d{2}\s*\))?(는|가|를|와|로)?", re.IGNORECASE)
 _PARTICLE = {"는": "은", "가": "이", "를": "을", "와": "과", "로": "으로"}
+_FEDERAL = re.compile(r"연방")
+_FEDERAL_LIST = re.compile(r"미(?:국)?\s*연방\s*(?:정부\s*)?기관(?:의)?\s*(?:(?:취약점\s*)?(?:카탈로그|목록)|대응\s*기한)"
+                           r"(?:\s*\(\s*VulnCheck\s*KEV\s*\))?")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
 _table: Optional[Dict] = None
 _lock = threading.Lock()
@@ -208,6 +213,20 @@ def impact_fits(tid: str, text: str) -> bool:
     return hint is None or bool(hint.search(_CIA_TRIAD.sub(" ", text)))
 
 
+def no_federal(text: str, state: Dict) -> str:
+    if state.get("is_kev") or not _FEDERAL.search(text):
+        return text
+    kept = []
+    for sentence in _SENTENCE_END.split(text):
+        if _FEDERAL.search(sentence):
+            if state.get("is_vulncheck_kev") and not _DATE.search(sentence):
+                sentence = _FEDERAL_LIST.sub("VulnCheck KEV", sentence)
+            if _FEDERAL.search(sentence):
+                continue
+        kept.append(sentence)
+    return " ".join(kept).strip()
+
+
 def korean_terms(text: str) -> str:
     return _EN_DUE_DATE.sub(lambda m: "미 연방기관 대응 기한" + (m.group(1) or "") + _PARTICLE.get(m.group(2) or "", ""), text)
 
@@ -305,30 +324,38 @@ def exploitation_fallback(state: Dict) -> str:
 
 def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable) -> Tuple[Optional[Dict], Counter]:
     stats: Counter = Counter()
+
+    def tidy(text: str) -> str:
+        fixed = korean_terms(text)
+        if fixed != text:
+            stats["영어 문구 바꿈"] += 1
+        sound = no_federal(fixed, state)
+        if sound != fixed:
+            stats["미 연방기관 표현 고침(CISA KEV 아님)"] += 1
+        return sound
+
     steps = check_steps(raw.get("attack_steps"), t, stats)
+    for s in steps:
+        s["text"] = tidy(s["text"]).rstrip(" .")
+    steps = [s for s in steps if s["text"]]
     if not steps:
         stats["단계 없음"] += 1
         return None, stats
 
-    def korean(text: str) -> str:
-        fixed = korean_terms(text)
-        if fixed != text:
-            stats["영어 문구 바꿈"] += 1
-        return fixed
-
     exploitation = ""
     if exploitation_evidence(state):
-        exploitation = _clean(_clean(raw.get("exploitation"), _MAX_EXPLOITATION).replace(_INFERRED, " "))
+        exploitation = tidy(_clean(_clean(raw.get("exploitation"), _MAX_EXPLOITATION).replace(_INFERRED, " ")))
         if not exploitation:
             stats["악용 현황 채움"] += 1
             exploitation = exploitation_fallback(state)
     elif _clean(raw.get("exploitation")):
         stats["악용 현황 뺌(근거 없음)"] += 1
+    mitigation = [tidy(m) for m in check_mitigation(raw.get("mitigation"), facts, stats)]
     analysis = {
-        "root_cause": korean(_clean(raw.get("root_cause"), 1200)),
-        "scenario": compose_scenario(steps, t, korean(exploitation)),
-        "impact": korean(_clean(raw.get("impact"), 1200)),
-        "mitigation": [korean(m) for m in check_mitigation(raw.get("mitigation"), facts, stats)],
+        "root_cause": tidy(_clean(raw.get("root_cause"), 1200)),
+        "scenario": compose_scenario(steps, t, exploitation),
+        "impact": tidy(_clean(raw.get("impact"), 1200)),
+        "mitigation": [m for m in mitigation if m],
     }
     return analysis, stats
 
