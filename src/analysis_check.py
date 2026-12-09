@@ -10,7 +10,7 @@ from logger import logger
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
 
-ANALYSIS_RULE = 5
+ANALYSIS_RULE = 6
 EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
 EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
 MAX_STEPS = 4
