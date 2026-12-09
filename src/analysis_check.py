@@ -10,11 +10,12 @@ from logger import logger
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
 
-ANALYSIS_RULE = 4
+ANALYSIS_RULE = 5
 EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
 EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
 MAX_STEPS = 4
 MAX_MITIGATION = 5
+MAX_MITIGATION_TEXT = 600
 _MAX_STEP_TEXT = 300
 _MAX_EXPLOITATION = 300
 
@@ -284,18 +285,33 @@ def _mentions(known: str, version: str) -> bool:
     return len(ends) >= 2 and all(_mentions(known, p) for p in ends)
 
 
+def shorten(text: str, cap: int) -> str:
+    if len(text) <= cap:
+        return text
+    head = text[:cap - 1]
+    space = head.rfind(" ")
+    if space > cap // 2:
+        head = head[:space]
+    return head.rstrip(" ,·;:(/") + "…"
+
+
 def check_mitigation(items, facts: str, stats: Counter) -> List[str]:
     known = facts.lower()
     out: List[str] = []
     for item in items if isinstance(items, list) else []:
-        text = _clean(item, 300)
-        if not text or text in out:
+        full = _SPACES.sub(" ", str(item or "")).strip()
+        if not full:
             continue
-        missing = [v for v in _versions(text) if not _mentions(known, v.lower())]
+        text = shorten(full, MAX_MITIGATION_TEXT)
+        if text in out:
+            continue
+        missing = [v for v in _versions(full) if not _mentions(known, v.lower())]
         if missing:
             stats["대응 방안 지움(없는 버전)"] += 1
-            logger.debug(f"  대응 방안에서 뺌 — 입력에 없는 버전 {missing}: {text[:80]}")
+            logger.debug(f"  대응 방안에서 뺌 — 입력에 없는 버전 {missing}: {full[:80]}")
             continue
+        if text != full:
+            stats["대응 방안 줄임"] += 1
         out.append(text)
     if len(out) > MAX_MITIGATION:
         stats["대응 방안 넘침"] += len(out) - MAX_MITIGATION
