@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from logger import logger
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
 
-ANALYSIS_RULE = 7
+ANALYSIS_RULE = 8
 EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
 EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
 MAX_STEPS = 4
@@ -95,6 +96,23 @@ _ITEM_SPLIT = re.compile(r"(?<!\d),|,(?!\d)")
 _PARENS = re.compile(r"([ \t]*)\(([^()]*)\)")
 _LINK = re.compile(r"https?://[^\s()<>]+")
 _LINK_MARK = re.compile(r"\x00(\d+)\x00")
+SSVC_KO = {"ssvc_exploitation": ("Exploitation", {"active": "악용 진행 중", "poc": "PoC 공개", "none": "악용 확인 안 됨"}),
+           "ssvc_automatable": ("Automatable", {"yes": "자동화 가능", "no": "자동화 어려움"}),
+           "ssvc_technical_impact": ("Technical Impact", {"total": "기술적 영향 전면", "partial": "기술적 영향 부분"})}
+_SSVC_WORDS = {label.lower(): values for label, values in SSVC_KO.values()}
+_SSVC_PAIR = re.compile(r"(?<![A-Za-z])(Exploitation|Automatable|Technical Impact)(?:\s*[:=]\s*|(?:이|은|가|는)?\s+)"
+                        r"(active|poc|none|yes|no|total|partial)(?![A-Za-z])(으로|로|가|를|는|와)?", re.I)
+_SSVC_BARE = re.compile(r"(SSVC[^.\n]{0,15}?)(?<![A-Za-z])active(?![A-Za-z])(으로|로)?(?=\s*(?:상태|판정))")
+_SSVC_ACTIVE_KO = re.compile(r"(?<![A-Za-z])active\s*\(악용\s*진행\s*중\)(으로|로|가|를|는|와)?")
+_SSVC_GLOSS = re.compile(r"(?:(?<=[가-힣])|(?<=SSVC)|(?<=Exploitation))\s?\((?:active|total|partial)\)")
+_DUE_SET_BY = re.compile(r"\s*까지\s*(?:미\s*연방기관\s*)?(?:대응\s*)?기한\s*(?:내에|안에|에\s*맞춰)\s*(?:즉시\s*)?")
+_DUE_UNTIL = r"(?:까지|이전까지|전까지|이전에|전에|내에|안에|이전|전)(?![로가는도의후])"
+_DUE_TAIL = (r"(?:\s*(?:및|또는(?:\s*(?:즉시|가능한\s*(?:한\s*)?(?:가장\s*)?빠른\s*시일\s*(?:내에|안에)|가능한\s*(?:한\s*)?빨리|"
+             r"가급적\s*(?:빠르게|빨리|신속히)|최대한\s*(?:빠르게|빨리)))?))?")
+_COMPROMISE_WORD = re.compile(r"침해|징후|흔적|IoC|손상\s*여부|이상\s*(?:행위|활동|징후)|"
+                              r"비정상적인?\s*(?:로그|계정|프로세스|활동|접근|파일|트래픽|재부팅)|악용\s*(?:여부|시도)", re.I)
+_CHECK_WORD = re.compile(r"점검|확인|조사|탐색|검토|모니터링|분석|살펴|감사")
+COMPROMISE_CHECK = "노출된 시스템의 로그, 예기치 않은 계정, 파일 또는 프로세스를 점검해 침해 흔적이 있는지 확인한다."
 
 _table: Optional[Dict] = None
 _lock = threading.Lock()
@@ -291,6 +309,112 @@ def korean_terms(text: str) -> str:
     return _EN_DUE_DATE.sub(lambda m: "미 연방기관 대응 기한" + (m.group(1) or "") + _PARTICLE.get(m.group(2) or "", ""), text)
 
 
+def _josa(word: str, particle: str) -> str:
+    if not particle:
+        return ""
+    last = word[-1:]
+    if not ("가" <= last <= "힣"):
+        return particle
+    jong = (ord(last) - 0xAC00) % 28
+    if particle in ("로", "으로"):
+        return "로" if jong in (0, 8) else "으로"
+    no, yes = {"가": ("가", "이"), "를": ("를", "을"), "는": ("는", "은"), "와": ("와", "과")}.get(particle, (particle, particle))
+    return yes if jong else no
+
+
+def no_ssvc_english(text: str) -> str:
+    if not re.search(r"active|Exploitation|Automatable|Technical Impact|\((?:total|partial)\)", text, re.I):
+        return text
+
+    def pair(m):
+        word = _SSVC_WORDS[re.sub(r"\s+", " ", m.group(1)).lower()].get(m.group(2).lower())
+        return word + _josa(word, m.group(3) or "") if word else m.group(0)
+
+    text = _SSVC_ACTIVE_KO.sub(lambda m: "악용 진행 중" + _josa("악용 진행 중", m.group(1) or ""), text)
+    text = _SSVC_PAIR.sub(pair, text)
+    text = re.sub(r"SSVC\s+Exploitation\s+판정", "SSVC 판정", text)
+    text = _SSVC_BARE.sub(lambda m: m.group(1) + "악용 진행 중" + _josa("악용 진행 중", m.group(2) or ""), text)
+    text = text.replace("악용 진행 중 (악용 진행 중)", "악용 진행 중")
+    text = _SSVC_GLOSS.sub("", text)
+    return re.sub(r"SSVC\s+Exploitation(?![A-Za-z]|\s*[:=(])", "SSVC", text)
+
+
+def past_due(text: str, due, today) -> str:
+    due = str(due or "").strip()
+    if not due or not today or due >= str(today) or due not in text:
+        return text
+    d = re.escape(due)
+
+    def as_past(name):
+        def sub(m):
+            nxt = m.string[m.end():m.end() + 1]
+            if not nxt or nxt in ".,)]·;":
+                return f"{name}({due})이 이미 지났다"
+            return f"{name}({due})이 이미 지났으므로 즉시 "
+        return sub
+
+    text = re.sub(r"기한(?:인|은|이)?\s*\(?" + d + r"\)?\s*" + _DUE_UNTIL + _DUE_TAIL + r"\s*(?:즉시\s*)?", as_past("기한"), text)
+    text = re.sub(r"(?<![(\d-])" + d + _DUE_SET_BY.pattern, as_past("미 연방기관 대응 기한"), text)
+    return re.sub(r"(?<![(\d-])" + d + r"\s*" + _DUE_UNTIL + r"(?![^.\n]{0,15}기한)" + _DUE_TAIL + r"\s*(?:즉시\s*)?",
+                  as_past("미 연방기관 대응 기한"), text)
+
+
+def is_compromise_check(item: str) -> bool:
+    return bool(_COMPROMISE_WORD.search(item) and _CHECK_WORD.search(item))
+
+
+def tidy_text(text: str, state: Dict, today, stats: Counter) -> str:
+    rules = (("영어 문구 바꿈", korean_terms),
+             ("미 연방기관 표현 고침(CISA KEV 아님)", lambda x: no_federal(x, state)),
+             ("CVSS 약어 지움", no_cvss_codes),
+             ("SSVC 영어 값 바꿈", no_ssvc_english),
+             ("지난 KEV 기한 고침", lambda x: past_due(x, state.get("kev_due_date"), today)))
+    for name, rule in rules:
+        fixed = rule(text)
+        if fixed != text:
+            stats[name] += 1
+            text = fixed
+    return text
+
+
+_LINE_HEAD = re.compile(r"^(\*\*[^*\n]+\*\*\s*[–-]\s*)(.*)$")
+_LINE_TAIL = re.compile(r"^(.*?)((?: \(T\d{4}(?:\.\d{3})?: [^()\n]*\))?\.?(?: \[추정\])?)$")
+
+
+def tidy_stored(analysis: Dict, state: Dict, today) -> Tuple[Dict, Counter]:
+    stats: Counter = Counter()
+    out = dict(analysis)
+    for key in ("root_cause", "impact"):
+        if isinstance(out.get(key), str) and out[key]:
+            out[key] = tidy_text(out[key], state, today, stats)
+    if isinstance(out.get("mitigation"), list):
+        items = [tidy_text(m, state, today, stats) if isinstance(m, str) else m for m in out["mitigation"]]
+        out["mitigation"] = [m for m in items if m]
+    if isinstance(out.get("scenario"), str) and out["scenario"]:
+        lines = []
+        for line in out["scenario"].split("\n"):
+            head_m = _LINE_HEAD.match(line)
+            if not head_m:
+                fixed = tidy_text(line, state, today, stats) if line.strip() else line
+                if fixed.strip() or not line.strip():
+                    lines.append(fixed)
+                continue
+            head, rest = head_m.groups()
+            body, tail = _LINE_TAIL.match(rest).groups()
+            fixed = tidy_text(body, state, today, stats)
+            if fixed != body:
+                fixed = fixed.rstrip(" .")
+                if fixed and body.rstrip().endswith("."):
+                    fixed += "."
+            if not fixed:
+                if not (head.startswith("**실제 악용**") and exploitation_evidence(state)):
+                    continue
+                fixed, tail = exploitation_fallback(state), "."
+            lines.append(f"{head}{fixed}{tail}")
+        out["scenario"] = "\n".join(lines)
+    return (out if stats else analysis), stats
+
+
 def _resolve(raw, t: AttackTable, stats: Counter) -> str:
     m = _ID.search(str(raw or "").upper())
     if not m:
@@ -393,24 +517,21 @@ def exploitation_fallback(state: Dict) -> str:
     if state.get("is_vulncheck_kev"):
         parts.append("VulnCheck KEV 등재")
     if state.get("ssvc_exploitation") == "active":
-        parts.append("CISA SSVC 악용 진행(active)")
+        parts.append("CISA SSVC 악용 진행 중 판정")
     return " · ".join(parts)
 
 
-def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable) -> Tuple[Optional[Dict], Counter]:
+def _today() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+
+
+def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable,
+             today: Optional[str] = None) -> Tuple[Optional[Dict], Counter]:
     stats: Counter = Counter()
+    today = today or _today()
 
     def tidy(text: str) -> str:
-        fixed = korean_terms(text)
-        if fixed != text:
-            stats["영어 문구 바꿈"] += 1
-        sound = no_federal(fixed, state)
-        if sound != fixed:
-            stats["미 연방기관 표현 고침(CISA KEV 아님)"] += 1
-        plain = no_cvss_codes(sound)
-        if plain != sound:
-            stats["CVSS 약어 지움"] += 1
-        return plain
+        return tidy_text(text, state, today, stats)
 
     steps = check_steps(raw.get("attack_steps"), t, stats)
     for s in steps:
@@ -428,7 +549,11 @@ def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable) -> Tuple[Option
             exploitation = exploitation_fallback(state)
     elif _clean(raw.get("exploitation")):
         stats["악용 현황 뺌(근거 없음)"] += 1
-    mitigation = [tidy(m) for m in check_mitigation(raw.get("mitigation"), facts, stats)]
+    mitigation = [m for m in (tidy(m) for m in check_mitigation(raw.get("mitigation"), facts, stats)) if m]
+    if exploitation_evidence(state) and not any(is_compromise_check(m) for m in mitigation) \
+            and len(mitigation) < MAX_MITIGATION:
+        stats["침해 점검 항목 채움"] += 1
+        mitigation.append(COMPROMISE_CHECK)
     analysis = {
         "root_cause": tidy(_clean(raw.get("root_cause"), 1200)),
         "scenario": compose_scenario(steps, t, exploitation),
