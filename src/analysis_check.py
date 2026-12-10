@@ -10,7 +10,7 @@ from logger import logger
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
 
-ANALYSIS_RULE = 6
+ANALYSIS_RULE = 7
 EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
 EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
 MAX_STEPS = 4
@@ -79,6 +79,22 @@ _FEDERAL_LIST = re.compile(r"미(?:국)?\s*연방\s*(?:정부\s*)?기관(?:의)?
                            r"(?:\s*\(\s*VulnCheck\s*KEV\s*\))?")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_CVSS_ONE = (r"(?<![A-Za-z0-9])(?:(?:[CIA]/){1,2}[CIA]|AV|AC|PR|UI|Au|RL|RC|S|C|I|A|E):[A-Z](?![A-Za-z0-9])")
+_CVSS_GROUP = _CVSS_ONE + r"(?:\s*(?:/|,|및)\s*" + _CVSS_ONE + r")*"
+_CVSS_NAME = r"CVSS(?:[:\s]*v?\d\.\d)?"
+_CVSS_NOUN = r"(?:지표|항목|값|기준|조건|점수|기반)"
+_CVSS_ANY = re.compile(_CVSS_GROUP)
+_CVSS_PAREN = re.compile(r"\s*\(\s*(?:" + _CVSS_NAME + r"\s*[:/]?\s*)?" + _CVSS_GROUP + r"\s*\)")
+_CVSS_EXPLAINED = re.compile(_CVSS_GROUP + r"\s*\((?!\s*T\d{4})([^()]*)\)")
+_CVSS_AFTER_NAME = re.compile(_CVSS_NAME + r"(?:\s*[:/]\s*|\s+)" + _CVSS_GROUP)
+_CVSS_BEFORE_NOUN = re.compile(_CVSS_GROUP + r"(?=\s*" + _CVSS_NOUN + r")")
+_CVSS_LEFTOVER = re.compile(r"\s*(?:(?:" + _CVSS_NAME + r"|및|또는|그리고|and|or|예|등|벡터|지표|항목|값|기준|조건|점수|기반)"
+                            r"\s*(?:[:/]\s*)?)*")
+_JOINER_AT_EDGE = re.compile(r"^(?:및|또는|그리고|and|or)\s+|\s+(?:및|또는|그리고|and|or)$")
+_ITEM_SPLIT = re.compile(r"(?<!\d),|,(?!\d)")
+_PARENS = re.compile(r"([ \t]*)\(([^()]*)\)")
+_LINK = re.compile(r"https?://[^\s()<>]+")
+_LINK_MARK = re.compile(r"\x00(\d+)\x00")
 
 _table: Optional[Dict] = None
 _lock = threading.Lock()
@@ -228,6 +244,49 @@ def no_federal(text: str, state: Dict) -> str:
     return " ".join(kept).strip()
 
 
+def no_cvss_codes(text: str) -> str:
+    if not _CVSS_ANY.search(text):
+        return text
+    if "\n" in text:
+        return "\n".join(no_cvss_codes(line) for line in text.split("\n"))
+    links: List[str] = []
+
+    def hold(m):
+        link = m.group(0).rstrip(".,;:!?")
+        links.append(link)
+        return f"\x00{len(links) - 1}\x00" + m.group(0)[len(link):]
+
+    held = _LINK.sub(hold, text)
+    if not _CVSS_ANY.search(held):
+        return text
+    held = _CVSS_PAREN.sub("", held)
+    held = _CVSS_EXPLAINED.sub(lambda m: m.group(1), held)
+
+    def inside(m):
+        body = m.group(2)
+        if not _CVSS_ANY.search(body):
+            return m.group(0)
+        kept = []
+        for item in _ITEM_SPLIT.split(body):
+            if _CVSS_ANY.search(item):
+                item = _CVSS_BEFORE_NOUN.sub("CVSS", _CVSS_AFTER_NAME.sub("CVSS", item))
+                item = re.sub(r"\s{2,}", " ", _CVSS_ANY.sub("", item)).strip(" ,/:;")
+                item = _JOINER_AT_EDGE.sub("", item)
+                if _CVSS_LEFTOVER.fullmatch(item):
+                    continue
+            if item.strip():
+                kept.append(item.strip())
+        return f"{m.group(1)}({', '.join(kept)})" if kept else ""
+
+    held = _PARENS.sub(inside, held)
+    held = _CVSS_AFTER_NAME.sub("CVSS", held)
+    held = _CVSS_BEFORE_NOUN.sub("CVSS", held)
+    held = re.sub(r"CVSS\s+CVSS", "CVSS", held)
+    held = re.sub(r"[ \t]{2,}", " ", held)
+    out = _LINK_MARK.sub(lambda m: links[int(m.group(1))], held)
+    return out.strip(" \t") if out != text else text
+
+
 def korean_terms(text: str) -> str:
     return _EN_DUE_DATE.sub(lambda m: "미 연방기관 대응 기한" + (m.group(1) or "") + _PARTICLE.get(m.group(2) or "", ""), text)
 
@@ -348,7 +407,10 @@ def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable) -> Tuple[Option
         sound = no_federal(fixed, state)
         if sound != fixed:
             stats["미 연방기관 표현 고침(CISA KEV 아님)"] += 1
-        return sound
+        plain = no_cvss_codes(sound)
+        if plain != sound:
+            stats["CVSS 약어 지움"] += 1
+        return plain
 
     steps = check_steps(raw.get("attack_steps"), t, stats)
     for s in steps:
