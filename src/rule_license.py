@@ -9,7 +9,12 @@ SOURCES = {
                "license_url": "https://github.com/projectdiscovery/nuclei-templates/blob/main/LICENSE.md"},
     "et-open": {"license": "BSD", "license_url": "https://rules.emergingthreats.net/open/suricata-7.0/LICENSE"},
     "snort-community": {"license": "GPLv2", "license_url": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html"},
+    "vulncheck-community": {"license": "Apache-2.0",
+                            "license_url": "https://github.com/vulncheck-oss/initial-access-community/blob/main/LICENSE"},
+    "crowdsec": {"license": "MIT", "license_url": "https://github.com/crowdsecurity/hub/blob/master/LICENSE"},
 }
+
+NAMED_SOURCES = {"VulnCheck Community": "vulncheck-community"}
 
 YARA_REPOS = {
     "neo23x0/signature-base": ("DRL 1.1", ""),
@@ -21,16 +26,34 @@ YARA_REPOS = {
 }
 
 NETWORK_ENGINES = ("snort2", "snort3", "suricata5", "suricata7")
+CROWDSEC_ENGINES = ("crowdsec_appsec", "crowdsec_scenario")
+SINGLE_DETECTION_ENGINES = ("sigma", "yara", "splunk") + CROWDSEC_ENGINES
+SINGLE_ENGINES = ("sigma", "nuclei", "splunk", "yara") + CROWDSEC_ENGINES
 LINK_ONLY_ENGINES = ("nuclei",)
+SOURCE_NAMES = {"et-open": "ET Open", "snort-community": "Snort Community", "vulncheck-community": "VulnCheck",
+                "crowdsec": "CrowdSec", "sigma": "SigmaHQ", "splunk": "Splunk ESCU", "yara": "YARA Forge",
+                "nuclei": "nuclei-templates"}
+ENGINE_TITLES = {"sigma": "Sigma", "yara": "YARA", "splunk": "Splunk ESCU", "nuclei": "nuclei",
+                 "crowdsec_appsec": "CrowdSec AppSec", "crowdsec_scenario": "CrowdSec 시나리오"}
+SOURCE_UNITS = {"VulnCheck Community": "vulncheck"}
 
 _GITHUB = re.compile(r"github\.com/+([^/\s]+)/+([^/\s#?]+)", re.I)
 
 
 def source_of(rule: Dict) -> Optional[str]:
+    named = NAMED_SOURCES.get(rule.get("source") or "")
+    if named:
+        return named
     engine = rule.get("engine") or ""
+    if engine in CROWDSEC_ENGINES:
+        return "crowdsec"
     if engine in NETWORK_ENGINES:
         return "snort-community" if "community" in (rule.get("source") or "").lower() else "et-open"
     return engine or None
+
+
+def unit_of(rule: Dict) -> str:
+    return SOURCE_UNITS.get(rule.get("source") or "") or str(rule.get("engine") or "")
 
 
 def repo_of(url: str) -> str:
@@ -44,13 +67,14 @@ def et_open_sid_ok(sid: Optional[int]) -> bool:
 
 def terms(rule: Dict) -> Dict:
     engine = rule.get("engine") or ""
-    if engine == "yara":
+    source = source_of(rule)
+    if source == "yara":
         lic_url = str(rule.get("license_url") or "")
         if not lic_url.lower().startswith(("http://", "https://")):
             return {"license": "", "license_url": "", "holder": "", "link_only": True}
         name, holder = YARA_REPOS.get(repo_of(lic_url), ("", ""))
         return {"license": name, "license_url": lic_url, "holder": holder, "link_only": not name}
-    base = SOURCES.get(source_of(rule) or "")
+    base = SOURCES.get(source or "")
     if base is None:
         return {"license": str(rule.get("license") or ""), "license_url": str(rule.get("license_url") or ""),
                 "holder": "", "link_only": engine in LINK_ONLY_ENGINES}
@@ -62,7 +86,7 @@ def apply(rule: Dict) -> Dict:
     out = {k: v for k, v in rule.items() if k != "note"}
     t = terms(rule)
     out["license"] = t["license"]
-    if out.get("engine") == "yara":
+    if source_of(rule) == "yara":
         out["license_url"] = t["license_url"]
         if t["holder"]:
             out["holder"] = t["holder"]

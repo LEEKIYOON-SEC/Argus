@@ -106,9 +106,20 @@ _SSVC_BARE = re.compile(r"(SSVC[^.\n]{0,15}?)(?<![A-Za-z])active(?![A-Za-z])(으
 _SSVC_ACTIVE_KO = re.compile(r"(?<![A-Za-z])active\s*\(악용\s*진행\s*중\)(으로|로|가|를|는|와)?")
 _SSVC_GLOSS = re.compile(r"(?:(?<=[가-힣])|(?<=SSVC)|(?<=Exploitation))\s?\((?:active|total|partial)\)")
 _DUE_SET_BY = re.compile(r"\s*까지\s*(?:미\s*연방기관\s*)?(?:대응\s*)?기한\s*(?:내에|안에|에\s*맞춰)\s*(?:즉시\s*)?")
-_DUE_UNTIL = r"(?:까지|이전까지|전까지|이전에|전에|내에|안에|이전|전)(?![로가는도의후])"
+_DUE_UNTIL = r"(?:까지|이전까지|전까지|이전에|전에|내에|안에|이내에|이내|이전|전)(?![로가는도의후부])"
 _DUE_TAIL = (r"(?:\s*(?:및|또는(?:\s*(?:즉시|가능한\s*(?:한\s*)?(?:가장\s*)?빠른\s*시일\s*(?:내에|안에)|가능한\s*(?:한\s*)?빨리|"
              r"가급적\s*(?:빠르게|빨리|신속히)|최대한\s*(?:빠르게|빨리)))?))?")
+_DUE_NAME = r"기한(?:인|은|이)?\s*\(?{d}\)?"
+_DUE_OBEY = r"\s*(?:[을를]\s*)?준수(?:(?P<so>하여(?!야)\s*,?\s*)|(?P<verb>(?=[하해함할한합했]))|(?P<obj>\s*[를을]\s*))?"
+_DUE_FOLLOW = r"\s*에\s*(?:따라|맞춰|맞추어|맞게|유의하여|유의해)\s*"
+_DUE_REFER = r"\s*[을를]\s*참고(?:하여|해)\s*"
+_DUE_AMONG = re.compile(r"(?:^|\s)및\s+(?:\S+\s+){0,4}$")
+_DUE_URGENT = re.compile(r"(이미 지났(?:으므로|고)) 즉시 (?=(?:매우\s*)?(?:긴급|신속|즉각|시급|빠르|빠른|조속|서둘러|최대한|가능한\s*(?:한\s*)?빨리))")
+
+
+def _since(s: str, i: int) -> str:
+    start = max(s.rfind(". ", 0, i), s.rfind("\n", 0, i)) + 1
+    return "고" if "므로" in s[start:i] else "으므로"
 _COMPROMISE_WORD = re.compile(r"침해|징후|흔적|IoC|손상\s*여부|이상\s*(?:행위|활동|징후)|"
                               r"비정상적인?\s*(?:로그|계정|프로세스|활동|접근|파일|트래픽|재부팅)|악용\s*(?:여부|시도)", re.I)
 _CHECK_WORD = re.compile(r"점검|확인|조사|탐색|검토|모니터링|분석|살펴|감사")
@@ -344,19 +355,44 @@ def past_due(text: str, due, today) -> str:
     if not due or not today or due >= str(today) or due not in text:
         return text
     d = re.escape(due)
+    name = _DUE_NAME.format(d=d)
 
-    def as_past(name):
+    def as_past(label):
         def sub(m):
             nxt = m.string[m.end():m.end() + 1]
             if not nxt or nxt in ".,)]·;":
-                return f"{name}({due})이 이미 지났다"
-            return f"{name}({due})이 이미 지났으므로 즉시 "
+                return f"{label}({due})이 이미 지났다"
+            return f"{label}({due})이 이미 지났{_since(m.string, m.start())} 즉시 "
         return sub
 
-    text = re.sub(r"기한(?:인|은|이)?\s*\(?" + d + r"\)?\s*" + _DUE_UNTIL + _DUE_TAIL + r"\s*(?:즉시\s*)?", as_past("기한"), text)
+    def obey(m):
+        since = f"기한({due})이 이미 지났{_since(m.string, m.start())} 즉시 "
+        if m.group("so") is not None:
+            return since
+        if m.group("verb") is not None:
+            return since + "조치"
+        if m.group("obj") is not None:
+            return since + "조치를 "
+        nxt = m.string[m.end():m.end() + 1]
+        return f"기한({due})이 이미 지났다" if not nxt or nxt in ".,)]·;" else m.group(0)
+
+    def refer(m):
+        if _DUE_AMONG.search(m.string[max(0, m.start() - 40):m.start()]):
+            return m.group(0)
+        return as_past("기한")(m)
+
+    text = re.sub(name + r"\s*" + _DUE_UNTIL + _DUE_TAIL + r"\s*(?:즉시\s*)?", as_past("기한"), text)
     text = re.sub(r"(?<![(\d-])" + d + _DUE_SET_BY.pattern, as_past("미 연방기관 대응 기한"), text)
-    return re.sub(r"(?<![(\d-])" + d + r"\s*" + _DUE_UNTIL + r"(?![^.\n]{0,15}기한)" + _DUE_TAIL + r"\s*(?:즉시\s*)?",
+    text = re.sub(r"(?<![(\d-])" + d + r"\s*" + _DUE_UNTIL + r"(?![^.\n]{0,15}기한)" + _DUE_TAIL + r"\s*(?:즉시\s*)?",
                   as_past("미 연방기관 대응 기한"), text)
+    text = re.sub(name + _DUE_OBEY, obey, text)
+    text = re.sub(name + _DUE_FOLLOW, as_past("기한"), text)
+    text = re.sub(name + _DUE_REFER, refer, text)
+    text = re.sub(r"(?<![(\d-])" + d + r"의\s*(?:미\s*연방기관\s*)?(?:대응\s*)?기한\s*[을를]\s*참고(?:하여|해)\s*",
+                  as_past("미 연방기관 대응 기한"), text)
+    text = re.sub(r"기한(?:은|이)\s*\(?" + d + r"\)?\s*이므로\s*", as_past("기한"), text)
+    text = text.replace("이미 지났으므로 즉시 부터 ", "이미 지났으므로 즉시 ")
+    return _DUE_URGENT.sub(r"\1 ", text)
 
 
 def is_compromise_check(item: str) -> bool:

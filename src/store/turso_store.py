@@ -290,12 +290,15 @@ class TursoStore(Store):
             out.append({"id": cve_id, "last_alert_state": state})
         return out
 
+    _QUIET_LAST = ("CASE WHEN tier != 'T0' AND last_alert_at IS NULL AND coalesce(published, '') < ? "
+                   "THEN 1 ELSE 0 END")
+
     def get_translation_priority_candidates(self, limit: int, since: str, rule: int) -> List[Dict]:
         return self._translation_rows(
             f"{self._SHOWN_TITLE} NOT GLOB '*[가-힣]*' "
             "AND (tier IN ('T0', 'T1') OR published >= ?) "
             f"AND NOT {self._TRIED}",
-            (since, int(rule)), limit)
+            (since, int(rule), since), limit, order=f"{self._QUIET_LAST}, {self._PRIORITY_ORDER}")
 
     def get_translation_backfill_candidates(self, limit: int, after: str, rule: int) -> List[Dict]:
         return self._translation_rows(
@@ -312,12 +315,12 @@ class TursoStore(Store):
             (f"*{translation.GENERIC_SUFFIX}", int(rule)), limit)
 
     def get_missing_report_candidates(self, limit: int = 20) -> List[Dict]:
-        cols = ("id", "cvss_score", "epss_score", "is_kev", "last_alert_state", "updated_at")
+        cols = ("id", "cvss_score", "epss_score", "is_kev", "last_alert_state", "updated_at", "last_alert_at")
         rows = self._query(
             f"SELECT {', '.join(cols)} FROM cves "
             "WHERE last_alert_state IS NOT NULL AND has_analysis = 0 "
             "AND tier IN ('T0', 'T1') "
-            "ORDER BY CASE tier WHEN 'T0' THEN 0 ELSE 1 END, "
+            "ORDER BY CASE tier WHEN 'T0' THEN 0 ELSE 1 END, (last_alert_at IS NULL), "
             "  json_extract(last_alert_state, '$.is_kev_ransomware') DESC, "
             "  is_kev DESC, coalesce(published, '') DESC, cvss_score DESC "
             "LIMIT ?", (limit,))
@@ -330,7 +333,9 @@ class TursoStore(Store):
             "AND tier IN ('T0', 'T1') GROUP BY tier")
         return {t: n for t, n in rows}
 
-    _REFRESH_WHERE = "analysis_rule < ? AND +tier IN ('T0', 'T1') AND +updated_at >= ?"
+    VISIBLE = "(+updated_at >= ? OR +has_official_rules = 1 OR +is_kev = 1)"
+
+    _REFRESH_WHERE = f"analysis_rule < ? AND +tier IN ('T0', 'T1') AND {VISIBLE}"
 
     def get_analysis_refresh_candidates(self, limit: int, rule: int, days: int = SITE_DAYS) -> List[Dict]:
         cols = ("id", "cvss_score", "epss_score", "is_kev", "last_alert_state", "updated_at")
@@ -374,7 +379,7 @@ class TursoStore(Store):
         return out
 
     _RULE_COLS = ("id", "cvss_score", "epss_score", "is_kev",
-                  "has_official_rules", "rules_snapshot", "last_rule_check_at")
+                  "has_official_rules", "rules_snapshot", "last_rule_check_at", "updated_at")
 
     def get_rule_rows(self, cve_ids, days: int = 90) -> Dict[str, Dict]:
         ids = [str(c) for c in cve_ids if c]
@@ -385,7 +390,7 @@ class TursoStore(Store):
             marks = ",".join("?" * len(chunk))
             found = self._query(
                 f"SELECT {', '.join(self._RULE_COLS)} FROM cves WHERE id IN ({marks}) "
-                "AND last_alert_state IS NOT NULL AND updated_at >= ?", (*chunk, cutoff))
+                f"AND last_alert_state IS NOT NULL AND {self.VISIBLE}", (*chunk, cutoff))
             for values in found:
                 row = self._row(values, self._RULE_COLS)
                 rows[row["id"]] = row
@@ -485,16 +490,15 @@ class TursoStore(Store):
                     "last_alert_at", "last_alert_state", "rules_snapshot", "updated_at")
 
     def export_rows(self, since: Optional[str], days: int = SITE_DAYS) -> List[Dict]:
-        cutoff = since or _days_ago(days)
+        where, params = ("updated_at >= ?", (since,)) if since else (self.VISIBLE, (_days_ago(days),))
         rows = self._query(
             f"SELECT {', '.join(self._EXPORT_COLS)} FROM cves "
-            "WHERE last_alert_state IS NOT NULL AND updated_at >= ? ORDER BY id",
-            (cutoff,))
+            f"WHERE last_alert_state IS NOT NULL AND {where} ORDER BY id", params)
         return [self._row(r, self._EXPORT_COLS) for r in rows]
 
     def live_ids(self, days: int = SITE_DAYS) -> Set[str]:
         rows = self._query(
-            "SELECT id FROM cves WHERE last_alert_state IS NOT NULL AND updated_at >= ?",
+            f"SELECT id FROM cves WHERE last_alert_state IS NOT NULL AND {self.VISIBLE}",
             (_days_ago(days),))
         return {r[0] for r in rows}
 
@@ -505,12 +509,20 @@ class TursoStore(Store):
         rows = self._query(sql)
         return rows[0][0] if rows else 0
 
-    _RETENTION_COLS = ("id", "is_kev", "cvss_score", "epss_score", "last_alert_state")
+    def row_counts(self) -> Dict[str, int]:
+        rows = self._query(
+            "SELECT count(*), coalesce(sum(last_alert_state IS NOT NULL), 0), "
+            "coalesce(sum(last_alert_state IS NOT NULL AND (has_official_rules = 1 OR is_kev = 1 "
+            "OR tier IN ('T0', 'T1'))), 0) FROM cves")
+        total, tracked, kept = rows[0] if rows else (0, 0, 0)
+        return {"total": total, "tracked": tracked, "protected": kept}
+
+    _RETENTION_COLS = ("id", "is_kev", "cvss_score", "epss_score", "last_alert_state", "has_official_rules")
 
     def retention_rows(self, before: str, limit: int, *, tracked: bool = False,
                        unalerted: bool = False, oldest_first: bool = False,
                        offset: int = 0) -> List[Dict]:
-        clauses = ["updated_at < ?"]
+        clauses = ["updated_at < ?", "has_official_rules = 0", "is_kev = 0"]
         if tracked:
             clauses.append("last_alert_state IS NOT NULL")
         if unalerted:
@@ -518,7 +530,7 @@ class TursoStore(Store):
         rows = self._query(
             f"SELECT {', '.join(self._RETENTION_COLS)} FROM cves "
             f"WHERE {' AND '.join(clauses)} "
-            f"ORDER BY {'updated_at' if oldest_first else 'id'} LIMIT ? OFFSET ?",
+            "ORDER BY updated_at, id LIMIT ? OFFSET ?",
             (before, max(1, limit), max(0, offset)))
         return [self._row(r, self._RETENTION_COLS) for r in rows]
 

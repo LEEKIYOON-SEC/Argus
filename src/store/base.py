@@ -131,6 +131,10 @@ class Store(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def row_counts(self) -> Dict[str, int]:
+        raise NotImplementedError
+
+    @abstractmethod
     def retention_rows(self, before: str, limit: int, *, tracked: bool = False,
                        unalerted: bool = False, oldest_first: bool = False,
                        offset: int = 0) -> List[Dict]:

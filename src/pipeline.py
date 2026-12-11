@@ -23,6 +23,7 @@ STATE_FIELDS = frozenset({
     "has_poc", "poc_urls", "has_public_exploit",
     "has_metasploit_module", "metasploit_modules",
     "has_nuclei_template", "nuclei_severity",
+    "has_detection_rules",
     "ai_discovered", "ai_program", "ai_detail", "ai_url", "analysis",
     "cvss", "cvss_version", "cvss_scores", "epss", "epss_percentile", "assigner",
     "tier", "fired_triggers",
@@ -167,7 +168,8 @@ def carry_forward(state: Dict, last: Optional[Dict]) -> Dict:
 
 def process(state: Dict, db, notifier, *, reason_prefix: str = "",
             make_report=None, rows: Optional["RowCache"] = None,
-            silent: bool = False, hold: bool = False, source: str = "") -> Outcome:
+            silent: bool = False, hold: bool = False, source: str = "",
+            rules_info: Optional[Dict] = None) -> Outcome:
     cve_id = state['id']
     try:
         last_row = rows.get(cve_id) if rows is not None else db.get_cve(cve_id)
@@ -188,11 +190,11 @@ def process(state: Dict, db, notifier, *, reason_prefix: str = "",
         held = announce and not kev_new and (hold or notifier.should_hold())
         reason = f"{reason_prefix}{decision.reason}" if reason_prefix else decision.reason
 
-        rules_info = None
         if announce and not held and make_report is not None and not state.get('analysis'):
-            analysis, rules_info = make_report(state, decision.reason)
+            analysis, found = make_report(state, decision.reason)
             if analysis:
                 state['analysis'] = analysis
+            rules_info = found or rules_info
 
         sent = True
         if announce and not held:

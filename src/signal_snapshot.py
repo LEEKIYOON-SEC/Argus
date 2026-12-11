@@ -9,6 +9,7 @@ from typing import Callable, Dict, List, Optional, Set
 import ai_provenance
 import enrichment_sources
 import risk
+import rule_manager
 from logger import logger
 
 @dataclass(frozen=True)
@@ -19,6 +20,11 @@ class Source:
     load: Callable[[], Optional[Set[str]]]
     catch_up: Optional[Callable[[Set[str], object], Set[str]]] = None
     newest_first: bool = False
+    silent: bool = False
+    state_flag: str = ""
+    rules: bool = False
+    untracked_only: bool = False
+    retry_absent: bool = False
 
 
 _RANSOM_SUFFIX = "#ransomware"
@@ -77,6 +83,12 @@ def _poc_ids() -> Optional[Set[str]]:
     return set(idx) or None
 
 
+def _detection_ids() -> Optional[Set[str]]:
+    if not rule_manager.index_ok():
+        return None
+    return set(rule_manager.detection_ids()) or None
+
+
 POC_CATCH_UP_DAYS = 90
 
 
@@ -117,6 +129,8 @@ SOURCES: Dict[str, Source] = {
                _anthropic_cvd_ids),
         Source("poc_in_github", "PoC-in-GitHub", False, _poc_ids,
                catch_up=_poc_catch_up, newest_first=True),
+        Source("detection_rules", "공개 탐지 룰", False, _detection_ids, newest_first=True,
+               silent=True, state_flag="has_detection_rules", rules=True, untracked_only=True, retry_absent=True),
     )
 }
 

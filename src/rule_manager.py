@@ -45,6 +45,15 @@ def indexed_ids() -> List[str]:
     return list(_index())
 
 
+def detection_ids() -> List[str]:
+    return [cve for cve, entries in _index().items()
+            if any(isinstance(e, dict) and e.get("engine") not in LINK_ONLY_ENGINES for e in entries or [])]
+
+
+def index_units() -> set:
+    return {rule_license.unit_of(e) for entries in _index().values() for e in entries or [] if isinstance(e, dict)}
+
+
 def _keep_meta(payload: Dict) -> None:
     _META["generated_at"] = str(payload.get("generated_at") or "")
 
@@ -100,6 +109,10 @@ def _overrun(rule: Dict) -> bool:
     return span > 0 and len(body.splitlines()) > span
 
 
+def clip(text: str) -> str:
+    return text if len(text) <= _MAX_RULE_CHARS else text[:_MAX_RULE_CHARS] + _CUT_MARK
+
+
 def _cut(text: str, url: str) -> str:
     m = _LINES.search(url)
     if not m:
@@ -123,23 +136,26 @@ def _fetch_text(entry: Dict) -> Optional[str]:
     try:
         resp = requests.get(raw, timeout=30, headers={"User-Agent": "argus-rules"})
         resp.raise_for_status()
-        text = _cut(resp.text, url)
-        if len(text) > _MAX_RULE_CHARS:
-            text = text[:_MAX_RULE_CHARS] + _CUT_MARK
-        return text
+        return clip(_cut(resp.text, url))
     except requests.exceptions.RequestException as e:
         logger.debug(f"룰 원문 수신 실패({raw}): {e}")
         return None
 
 
+_VER_KEPT = rule_license.CROWDSEC_ENGINES
+
+
 def _pack(entry: Dict) -> Dict:
-    return rule_license.apply({
+    packed = {
         "source": entry.get("source", ""),
         "engine": entry.get("engine", ""),
         "url": entry.get("url", ""),
         "author": entry.get("author", ""),
         "license_url": entry.get("license_url", ""),
-    })
+    }
+    if packed["engine"] in _VER_KEPT and entry.get("ver"):
+        packed["ver"] = str(entry["ver"])
+    return rule_license.apply(packed)
 
 
 Pick = Tuple[Dict, Dict]
@@ -155,7 +171,7 @@ def _choose(entries: List[Dict]) -> Tuple[List[Pick], Dict[str, Pick]]:
             single.setdefault(engine, (entry, packed))
         elif engine in rule_license.NETWORK_ENGINES:
             queues.setdefault(engine, []).append((entry, packed))
-        elif engine in ("sigma", "yara", "splunk"):
+        elif engine in rule_license.SINGLE_DETECTION_ENGINES:
             if engine not in single or single[engine][1].get("link_only"):
                 single[engine] = (entry, packed)
     return [pick for queue in queues.values() for pick in queue], single
@@ -204,8 +220,8 @@ class RuleManager:
 
     def search_public_only(self, cve_id: str) -> Tuple[Dict, bool]:
         entries = self.lookup(cve_id)
-        rules: Dict = {"sigma": None, "network": [], "yara": None,
-                       "nuclei": None, "splunk": None}
+        rules: Dict = {k: None for k in rule_license.SINGLE_ENGINES}
+        rules["network"] = []
         if not entries:
             return rules, True
 
@@ -233,7 +249,7 @@ class RuleManager:
                            f"— '룰 없음'으로 기록하지 않는다")
             return rules, False
 
-        found = [k for k in ("sigma", "yara", "nuclei", "splunk") if rules.get(k)]
+        found = [k for k in rule_license.SINGLE_ENGINES if rules.get(k)]
         if rules["network"]:
             found.append(f"network({len(rules['network'])})")
         if found:

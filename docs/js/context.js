@@ -26,16 +26,19 @@
   };
 
   const ENGINES = {
-    sigma: { label: 'Sigma', kind: 'detect', source: 'SigmaHQ' },
+    sigma: { label: 'Sigma', kind: 'detect', source: 'SigmaHQ · VulnCheck' },
     splunk: { label: 'Splunk ESCU', kind: 'detect', source: 'Splunk security_content' },
-    yara: { label: 'YARA', kind: 'detect', source: 'YARA Forge' },
-    snort2: { label: 'Snort 2', kind: 'detect', source: 'ET Open · Snort Community' },
+    yara: { label: 'YARA', kind: 'detect', source: 'YARA Forge · VulnCheck' },
+    snort2: { label: 'Snort 2', kind: 'detect', source: 'ET Open · Snort Community · VulnCheck' },
     snort3: { label: 'Snort 3', kind: 'detect', source: 'ET Open · Snort Community' },
     suricata5: { label: 'Suricata 5', kind: 'detect', source: 'ET Open' },
-    suricata7: { label: 'Suricata 7', kind: 'detect', source: 'ET Open' },
+    suricata7: { label: 'Suricata 7', kind: 'detect', source: 'ET Open · VulnCheck' },
+    crowdsec_appsec: { label: 'CrowdSec AppSec', kind: 'detect', source: 'CrowdSec Hub' },
+    crowdsec_scenario: { label: 'CrowdSec 시나리오', kind: 'detect', source: 'CrowdSec Hub' },
     nuclei: { label: 'nuclei', kind: 'check', source: 'nuclei-templates' },
   };
-  const ENGINE_ORDER = ['sigma', 'suricata7', 'suricata5', 'snort3', 'snort2', 'splunk', 'yara', 'nuclei'];
+  const ENGINE_ORDER = ['sigma', 'suricata7', 'suricata5', 'snort3', 'snort2', 'crowdsec_appsec', 'crowdsec_scenario',
+                        'splunk', 'yara', 'nuclei'];
   const NETWORK = new Set(['snort2', 'snort3', 'suricata5', 'suricata7']);
   const engineInfo = e => ENGINES[e] || { label: e, kind: 'detect', source: e };
   const isCheck = e => engineInfo(e).kind === 'check';
@@ -45,6 +48,7 @@
     { key: 'sigma', label: 'Sigma', engines: ['sigma'] },
     { key: 'yara', label: 'YARA', engines: ['yara'] },
     { key: 'splunk', label: 'Splunk', engines: ['splunk'] },
+    { key: 'crowdsec', label: 'CrowdSec', engines: ['crowdsec_appsec', 'crowdsec_scenario'] },
   ];
 
 
@@ -70,7 +74,7 @@
       def: 'OSV에 이 CVE의 수정 버전이 하나 이상 있는 경우. OSV 기록은 있는데 수정 버전이 없으면 없음, OSV 기록이 없으면 미확인입니다' },
     { code: 'PUBLIC_DETECTION', group: 'detection', short: '탐지 룰', key: 'detection',
       question: '공개된 탐지 룰이 있는가',
-      def: 'Sigma · Snort · Suricata · Splunk · YARA 룰 중 하나 이상. Argus가 색인하는 공개 저장소 기준입니다. nuclei 점검 템플릿은 대상에 요청을 보내 취약한지 확인하는 템플릿이라 넣지 않습니다' },
+      def: 'Sigma · Snort · Suricata · Splunk · YARA · CrowdSec 룰 중 하나 이상. Argus가 색인하는 공개 저장소 기준입니다. nuclei 점검 템플릿은 대상에 요청을 보내 취약한지 확인하는 템플릿이라 넣지 않습니다' },
     { code: 'HIGH_EPSS', group: 'scores', short: 'EPSS 상위 5%', key: 'high-epss',
       question: '악용 확률 예측이 높은가',
       def: 'EPSS 백분위 95 이상(백분위가 없으면 확률 9.3% 이상, 알림 판정과 같은 기준). 예측값이며 악용이 확인됐다는 뜻은 아닙니다' },
@@ -288,7 +292,9 @@
   const SID = { 'CISA KEV': 'cisa-kev', 'VulnCheck KEV': 'vulncheck-kev', 'CISA SSVC': 'cisa-adp', 'Exploit-DB': 'exploit-db',
                 Metasploit: 'metasploit', 'PoC-in-GitHub': 'poc-in-github', OSV: 'osv', '공개 룰 색인': 'rule-index' };
   const ENGINE_SID = { sigma: 'sigma', splunk: 'splunk', yara: 'yara', snort2: 'et-open', snort3: 'et-open',
-                       suricata5: 'et-open', suricata7: 'et-open', nuclei: 'nuclei' };
+                       suricata5: 'et-open', suricata7: 'et-open', nuclei: 'nuclei',
+                       crowdsec_appsec: 'crowdsec', crowdsec_scenario: 'crowdsec' };
+  const NAMED_SOURCES = { 'VulnCheck Community': 'vulncheck-community' };
 
   const RULE_LICENSE = {
     sigma: { license: 'DRL 1.1', url: 'https://github.com/SigmaHQ/Detection-Rule-License' },
@@ -297,12 +303,16 @@
     'et-open': { license: 'BSD', url: 'https://rules.emergingthreats.net/open/suricata-7.0/LICENSE', holder: '© 2003-2026 Emerging Threats' },
     'snort-community': { license: 'GPLv2', url: 'https://www.gnu.org/licenses/old-licenses/gpl-2.0.html',
                          holder: '© 2001-2026 Sourcefire, Inc. 및 각 작성자' },
+    'vulncheck-community': { license: 'Apache-2.0', url: 'https://github.com/vulncheck-oss/initial-access-community/blob/main/LICENSE',
+                             holder: '© 2026 VulnCheck Inc.' },
+    crowdsec: { license: 'MIT', url: 'https://github.com/crowdsecurity/hub/blob/master/LICENSE', holder: '© 2025 CrowdSecurity' },
   };
   const LEGACY_LICENSE = new Set(['룰별 상이']);
   const httpUrl = u => (/^https?:\/\//i.test(String(u || '')) ? String(u) : '');
 
   function ruleSource(rule) {
     const r = rule || {};
+    if (Object.prototype.hasOwnProperty.call(NAMED_SOURCES, r.source || '')) return NAMED_SOURCES[r.source];
     if (NETWORK.has(r.engine)) return /community/i.test(r.source || '') ? 'snort-community' : 'et-open';
     return ENGINE_SID[r.engine] || null;
   }
@@ -311,7 +321,7 @@
     const r = rule || {};
     const sid = ruleSource(r);
     const stored = String(r.license || '').trim();
-    if (r.engine === 'yara') {
+    if (sid === 'yara') {
       const licenseUrl = httpUrl(r.license_url);
       return { sid, license: LEGACY_LICENSE.has(stored) ? '' : stored, licenseUrl, holder: String(r.holder || '').trim(),
                body: !r.link_only && !!licenseUrl, ruleUrl: httpUrl(r.url) };
@@ -484,7 +494,7 @@
         ? row('공개 룰 색인', 'unknown', '어떤 룰인지 기록 없음', { kind: 'detect', basis: 'CVE ID',
             detail: '공개 룰이 있다고만 기록돼 있고 엔진과 룰 내용이 남아 있지 않습니다. nuclei 점검 템플릿일 수도 있어 탐지 룰로 세지 않습니다' })
         : row('공개 룰 색인', 'miss', '색인된 공개 룰 없음',
-              { kind: 'detect', basis: 'CVE ID', detail: 'Sigma · ET/Snort · Suricata · Splunk · YARA · nuclei에서 찾음' }));
+              { kind: 'detect', basis: 'CVE ID', detail: 'Sigma · ET/Snort · Suricata · Splunk · YARA · VulnCheck · CrowdSec · nuclei에서 찾음' }));
     }
     return rows;
   }
@@ -832,9 +842,15 @@
     return `detail/${String(n).padStart(3, '0')}.json`;
   }
 
+  const SINGLE_RULE_KEYS = ['sigma', 'splunk', 'yara', 'crowdsec_appsec', 'crowdsec_scenario'];
+
   function ruleSourcesOf(cve) {
     const r = (cve && cve.rules) || {};
-    const seen = new Set(['sigma', 'splunk', 'yara'].filter(k => r[k]));
+    const seen = new Set();
+    for (const k of SINGLE_RULE_KEYS) {
+      const s = r[k] ? ruleSource(Object.assign({ engine: k }, r[k])) : null;
+      if (s) seen.add(s);
+    }
     for (const n of r.network || []) {
       const s = ruleSource(n);
       if (s) seen.add(s);
@@ -851,7 +867,8 @@
   }
 
   return {
-    EPSS_P_HIGH, EPSS_SCORE_HIGH, CVSS_CRITICAL, URL, ENGINES, ENGINE_ORDER, RULE_FAMILIES, engineInfo, RULE_LICENSE, ruleSource, ruleTerms,
+    EPSS_P_HIGH, EPSS_SCORE_HIGH, CVSS_CRITICAL, URL, ENGINES, ENGINE_ORDER, RULE_FAMILIES, SINGLE_RULE_KEYS, engineInfo, RULE_LICENSE,
+    ruleSource, ruleTerms,
     ET_FILES, ruleSid, ruleLink,
     SIGNALS, SIGNAL, SIGNAL_BY_KEY, CORRELATIONS, CORRELATION, REASON, SID, ENGINE_SID,
     scoreFacts, epssHigh, patchState, hasFix, fixedVersions, detectionEngines, ruleEngines, ruleFamilies, hasCheckTemplate,

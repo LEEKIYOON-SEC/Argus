@@ -1,3 +1,5 @@
+import base64
+import binascii
 import datetime
 import hashlib
 import io
@@ -7,7 +9,7 @@ import re
 import sys
 import tarfile
 import zipfile
-from typing import Dict, List, Optional, Pattern, Set
+from typing import Dict, List, Optional, Pattern, Set, Tuple
 
 import requests
 
@@ -24,7 +26,9 @@ _OUT = os.path.join(_DATA, "detection-rules.json")
 
 _TIMEOUT = 180
 
-ALL_ENGINES = frozenset(("sigma", "nuclei", "splunk", "yara", "snort2", "snort3", "suricata5", "suricata7"))
+ALL_ENGINES = frozenset(("sigma", "nuclei", "splunk", "yara", "snort2", "snort3", "suricata5", "suricata7")
+                        + rule_license.CROWDSEC_ENGINES)
+ALL_UNITS = ALL_ENGINES | frozenset(rule_license.SOURCE_UNITS.values())
 
 
 MAX_PER_ENGINE = 3
@@ -45,12 +49,20 @@ def cves_in(text: str, *forms: Pattern) -> Set[str]:
     return found
 
 
+_GROUP_CAP = {"vulncheck": 20}
+
+
+def _cap_group(entry: Dict) -> Tuple[str, str]:
+    return str(entry.get("engine") or ""), rule_license.SOURCE_UNITS.get(entry.get("source") or "", "")
+
+
 def _add(index: Dict[str, List[Dict]], cve: str, entry: Dict) -> None:
     bucket = index.setdefault(cve.upper(), [])
-    same = [e for e in bucket if e.get("engine") == entry.get("engine")]
+    group = _cap_group(entry)
+    same = [e for e in bucket if _cap_group(e) == group]
     if any(e.get("path") == entry.get("path") for e in same):
         return
-    if len(same) >= MAX_PER_ENGINE:
+    if len(same) >= _GROUP_CAP.get(group[1], MAX_PER_ENGINE):
         return
     bucket.append(entry)
 
@@ -276,6 +288,182 @@ def collect_network(index: Dict[str, List[Dict]]) -> Set[str]:
     return done - failed
 
 
+_VC_OWNER, _VC_REPO, _VC_REF = "vulncheck-oss", "initial-access-community", "main"
+_VC_SOURCE = "VulnCheck Community"
+_VC_FILES = ((".snort.rule", "snort2"), (".snort.rules", "snort2"),
+             (".suricata.rule", "suricata7"), (".suricata.rules", "suricata7"),
+             (".yara", "yara"), (".yar", "yara"),
+             (".sigma", "sigma"), (".sigma.yml", "sigma"), (".sigma.yaml", "sigma"))
+_VC_PATH = re.compile(r"^feed/(cve-\d{4}-\d{4,})/([^/]+)$", re.I)
+_ACTION = re.compile(r"\s*(?:alert|drop|reject|sdrop|pass|log)\s", re.I)
+_MSG = re.compile(r'\bmsg\s*:\s*"((?:[^"\\]|\\.)*)"')
+_YARA_CVE = re.compile(r'^\s*cve\s*=\s*"([^"]*)"', re.M | re.I)
+_YARA_RULE = re.compile(r"^\s*(?:private\s+|global\s+)*rule\s+(\w+)", re.M)
+_YARA_AUTHOR = re.compile(r'^\s*author\s*=\s*"([^"]+)"', re.M)
+
+
+def vulncheck_engine(name: str) -> Optional[str]:
+    low = name.lower()
+    for suffix, engine in _VC_FILES:
+        if low.endswith(suffix):
+            return engine
+    return None
+
+
+def network_rules(text: str) -> List[Tuple[int, int, str]]:
+    found: List[Tuple[int, int, str]] = []
+    start, lines = 0, []
+    for no, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not lines:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start = no
+        lines.append(line.rstrip())
+        if not stripped.endswith("\\"):
+            found.append((start, no, "\n".join(lines)))
+            lines = []
+    if lines:
+        found.append((start, start + len(lines) - 1, "\n".join(lines)))
+    return [r for r in found if _ACTION.match(r[2])]
+
+
+def flat(code: str) -> str:
+    return re.sub(r"\\[ \t]*\r?\n[ \t]*", " ", code)
+
+
+def vulncheck_cves(engine: str, text: str, folder_cve: str) -> Set[str]:
+    found = {folder_cve.upper()}
+    if engine in rule_license.NETWORK_ENGINES:
+        one = flat(text)
+        found |= {"CVE-" + m.group(1) for m in _REF_CVE.finditer(one)}
+        for msg in _MSG.findall(one):
+            found |= {c.upper() for c in CVE_RE.findall(msg)}
+    elif engine == "yara":
+        for value in _YARA_CVE.findall(text):
+            found |= {c.upper() for c in CVE_RE.findall(value)}
+        for name in _YARA_RULE.findall(text):
+            found |= {"CVE-" + "-".join(m.groups()) for m in _NAME_CVE.finditer(name)}
+    elif engine == "sigma":
+        found |= {"CVE-" + m.group(1) for m in _TAG_CVE.finditer(text)}
+    return found
+
+
+def _vulncheck_author(engine: str, text: str) -> str:
+    if engine == "yara":
+        m = _YARA_AUTHOR.search(text)
+        return m.group(1).strip()[:120] if m else ""
+    return rule_manager.author_of(text) if engine == "sigma" else ""
+
+
+def collect_vulncheck(index: Dict[str, List[Dict]]) -> Set[str]:
+    data = _github_tarball(_VC_OWNER, _VC_REPO, _VC_SOURCE)
+    if data is None:
+        return set()
+    by_engine: Dict[str, int] = {}
+    folders: Set[str] = set()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            for member in tar.getmembers():
+                if not member.isfile():
+                    continue
+                path = member.name.split("/", 1)[1] if "/" in member.name else member.name
+                m = _VC_PATH.match(path)
+                engine = vulncheck_engine(path) if m else None
+                if not engine:
+                    continue
+                f = tar.extractfile(member)
+                if not f:
+                    continue
+                text = f.read().decode("utf-8", errors="ignore")
+                url = f"https://github.com/{_VC_OWNER}/{_VC_REPO}/blob/{_VC_REF}/{path}"
+                folders.add(m.group(1).upper())
+                if engine in rule_license.NETWORK_ENGINES:
+                    for first, last, code in network_rules(text):
+                        for cve in vulncheck_cves(engine, code, m.group(1)):
+                            _add(index, cve, rule_license.apply({
+                                "engine": engine, "source": _VC_SOURCE, "path": _network_key(_VC_SOURCE, flat(code)),
+                                "url": f"{url}#L{first}-L{last}", "code": code}))
+                            by_engine[engine] = by_engine.get(engine, 0) + 1
+                    continue
+                body = text.strip("\r\n")
+                if not body.strip():
+                    continue
+                for cve in vulncheck_cves(engine, body, m.group(1)):
+                    _add(index, cve, rule_license.apply({
+                        "engine": engine, "source": _VC_SOURCE, "path": path, "url": url,
+                        "ver": version_of(engine, body), "author": _vulncheck_author(engine, body),
+                        "code": rule_manager.clip(body)}))
+                    by_engine[engine] = by_engine.get(engine, 0) + 1
+    except tarfile.TarError as e:
+        logger.warning(f"  ⚠️ {_VC_SOURCE} 압축 해제 실패: {e}")
+        return set()
+    if not by_engine:
+        logger.warning(f"  ⚠️ {_VC_SOURCE}: 읽은 룰이 없다(feed/cve-… 구성이 바뀌었는지 확인) → 직전 색인에서 이월")
+        return set()
+    logger.info(f"  ✅ {_VC_SOURCE}: CVE 폴더 {len(folders)}개 · {sum(by_engine.values())}개 매핑 {by_engine}")
+    return {rule_license.SOURCE_UNITS[_VC_SOURCE]}
+
+
+_CROWDSEC_INDEX = "https://raw.githubusercontent.com/crowdsecurity/hub/master/.index.json"
+_CROWDSEC_KINDS = (("appsec-rules", "crowdsec_appsec"), ("scenarios", "crowdsec_scenario"))
+_CROWDSEC_AUTHOR = "crowdsecurity"
+_CROWDSEC_SOURCE = "CrowdSec"
+
+
+def crowdsec_cves(name: str, item: Dict) -> Set[str]:
+    labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+    found: Set[str] = set()
+    for tag in labels.get("classification") or []:
+        if isinstance(tag, str) and tag.lower().startswith("cve."):
+            found |= {c.upper() for c in CVE_RE.findall(tag)}
+    return found | {c.upper() for c in CVE_RE.findall(str(name))}
+
+
+def _crowdsec_body(item: Dict) -> str:
+    try:
+        return base64.b64decode(str(item.get("content") or "")).decode("utf-8").rstrip()
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return ""
+
+
+def collect_crowdsec(index: Dict[str, List[Dict]]) -> Set[str]:
+    try:
+        resp = requests.get(_CROWDSEC_INDEX, timeout=_TIMEOUT, headers={"User-Agent": "argus-rule-index"})
+        resp.raise_for_status()
+        hub = resp.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logger.warning(f"  ⚠️ CrowdSec Hub 색인 다운로드 실패 → 생략: {e}")
+        return set()
+    done: Set[str] = set()
+    for kind, engine in _CROWDSEC_KINDS:
+        items = hub.get(kind) if isinstance(hub, dict) else None
+        if not isinstance(items, dict) or not items:
+            logger.warning(f"  ⚠️ CrowdSec Hub 색인에 {kind} 가 없다 → 이 엔진은 직전 색인에서 이월")
+            continue
+        n = 0
+        for name, item in items.items():
+            if not isinstance(item, dict) or not str(name).startswith(_CROWDSEC_AUTHOR + "/"):
+                continue
+            cves = crowdsec_cves(name, item)
+            path = str(item.get("path") or "")
+            ver = str(item.get("version") or "")
+            if not cves or not path or ((item.get("versions") or {}).get(ver) or {}).get("deprecated"):
+                continue
+            entry = {"engine": engine, "source": _CROWDSEC_SOURCE, "path": path, "ver": ver,
+                     "url": f"https://github.com/crowdsecurity/hub/blob/master/{path}",
+                     "author": str(item.get("author") or _CROWDSEC_AUTHOR)}
+            body = _crowdsec_body(item)
+            if body:
+                entry["code"] = rule_manager.clip(body)
+            for cve in cves:
+                _add(index, cve, rule_license.apply(entry))
+                n += 1
+        done.add(engine)
+        logger.info(f"  ✅ CrowdSec {kind}: {n}개 매핑")
+    return done
+
+
 def load_previous() -> Dict[str, List[Dict]]:
     try:
         payload = pages.fetch_published_json("detection-rules.json", timeout=_TIMEOUT)
@@ -299,11 +487,15 @@ def carry_missing(index: Dict[str, List[Dict]], prev: Dict[str, List[Dict]],
     carried = 0
     for cve, entries in prev.items():
         for entry in entries or []:
-            if not isinstance(entry, dict) or entry.get("engine") not in missing:
+            if not isinstance(entry, dict) or rule_license.unit_of(entry) not in missing:
                 continue
             _add(index, cve, entry)
             carried += 1
     return carried
+
+
+COLLECTORS = (collect_nuclei, collect_sigma, collect_network, collect_splunk, collect_yara,
+              collect_vulncheck, collect_crowdsec)
 
 
 def main() -> int:
@@ -313,25 +505,25 @@ def main() -> int:
 
     index: Dict[str, List[Dict]] = {}
     refreshed: Set[str] = set()
-    for fn in (collect_nuclei, collect_sigma, collect_network,
-               collect_splunk, collect_yara):
+    for fn in COLLECTORS:
         try:
             refreshed |= fn(index) or set()
         except Exception as e:
             logger.error(f"{fn.__name__} 실패 → 계속 진행: {e}")
 
-    missing = set(ALL_ENGINES) - refreshed
-    if missing == ALL_ENGINES:
+    missing = set(ALL_UNITS) - refreshed
+    if missing == ALL_UNITS:
         logger.error("모든 소스가 실패했습니다 — 기존 파일을 덮어쓰지 않고 종료")
         return 1
     if missing:
-        logger.warning(f"갱신 못 한 엔진 {sorted(missing)} — 직전 인덱스에서 이월한다 "
+        logger.warning(f"갱신 못 한 엔진 · 출처 {sorted(missing)} — 직전 인덱스에서 이월한다 "
                        f"(못 받은 것을 '룰 없음'으로 만들지 않는다)")
-        carried = carry_missing(index, load_previous(), missing)
-        logger.info(f"  이월 {carried:,}개 매핑")
-        if carried == 0:
+        prev = load_previous()
+        if not prev:
             logger.error("이월할 직전 인덱스도 없습니다 — 덮어쓰지 않고 종료")
             return 1
+        carried = carry_missing(index, prev, missing)
+        logger.info(f"  이월 {carried:,}개 매핑")
 
     if not index:
         logger.error("수집된 룰이 없습니다 — 기존 파일을 덮어쓰지 않고 종료")
@@ -344,9 +536,11 @@ def main() -> int:
 
     payload = {
         "_source": "SigmaHQ · Emerging Threats Open · Snort Community · "
-                   "nuclei-templates · Splunk ESCU · YARA Forge",
+                   "nuclei-templates · Splunk ESCU · YARA Forge · "
+                   "VulnCheck Initial Access Community · CrowdSec Hub",
         "_license": "항목마다 license 필드 참조(src/rule_license.py) — 재게시 시 출처 · author · "
                     "라이선스 고지를 함께 싣고, link_only 항목은 본문을 싣지 않는다",
+        "licenses": rule_license.SOURCES,
         "schema": 1,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "engines": by_engine,

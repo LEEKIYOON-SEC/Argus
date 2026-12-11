@@ -15,6 +15,7 @@ import enrichment_sources
 import pages
 import risk
 import rule_license
+import rule_refresh
 from fields import CWE_RE, meaningful
 from rule_manager import LINK_ONLY_ENGINES, author_of
 from store import create_store
@@ -22,7 +23,7 @@ from store.base import StoreError
 from weekly_report import publish_weekly_report
 
 
-_SINGLE_RULE_KEYS = ("sigma", "nuclei", "splunk", "yara")
+_SINGLE_RULE_KEYS = rule_license.SINGLE_ENGINES
 
 
 def _flat_ssvc(state: dict) -> dict:
@@ -44,6 +45,8 @@ def _verdict_of(state: dict, entry: dict):
         "is_kev": entry.get("is_kev", False),
         "cvss": entry.get("cvss", 0) or 0,
         "epss": entry.get("epss", 0) or 0,
+        "has_detection_rules": bool(state.get("has_detection_rules")) or any(
+            e not in rule_refresh.CHECK_KEYS for e in entry.get("rule_engines") or []),
     })
 
 
@@ -70,7 +73,7 @@ def _triggers_of(state: dict, verdict) -> list:
     return sorted(verdict.triggers, key=lambda k: _TRIGGER_ORDER.get(k, 99))
 
 
-_EXPORT_SCHEMA = 5
+_EXPORT_SCHEMA = 6
 _MAX_REFERENCES = 8
 _ANALYSIS_KEYS = ("root_cause", "scenario", "impact")
 
@@ -600,6 +603,10 @@ def load_previous_export(data_dir: str) -> tuple:
         return None, None
 
 
+def pinned(entry: dict) -> bool:
+    return bool(entry.get("has_official_rules") or entry.get("is_kev"))
+
+
 def merge_exports(previous: list, fresh: list, days: int = 90, keep=None) -> list:
     cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
     by_id = {r.get("id"): r for r in previous if r.get("id")}
@@ -612,7 +619,7 @@ def merge_exports(previous: list, fresh: list, days: int = 90, keep=None) -> lis
             del by_id[k]
         if dropped:
             print(f"  DB 에서 사라진 {len(dropped):,}건을 병합에서 제외", flush=True)
-    merged = [r for r in by_id.values() if (r.get("updated") or "") >= cutoff]
+    merged = [r for r in by_id.values() if (r.get("updated") or "") >= cutoff or pinned(r)]
     merged.sort(key=lambda r: r.get("updated") or "", reverse=True)
     return merged
 
@@ -706,7 +713,8 @@ RETENTION_BATCH = 1000
 
 
 def _doomed(rows: list) -> list:
-    return [r["id"] for r in rows if r.get("id") and not _is_alerting_row(r)]
+    return [r["id"] for r in rows if r.get("id") and not _is_alerting_row(r)
+            and not r.get("has_official_rules") and not r.get("is_kev")]
 
 
 RETENTION_PAGES = 10
@@ -749,34 +757,35 @@ def apply_retention_policy(db, days: int = 120, marker_days: int = 30,
         print(f"  오래된 행 {purged_count}건 삭제 ({delete_days}일 경과)", flush=True)
 
     capped = 0
-    tracked_now = _count(db, tracked=True)
-    if tracked_now > max_rows:
-        excess = tracked_now - max_rows
+    counts = _counts(db)
+    deletable = counts["tracked"] - counts["protected"]
+    if deletable > max_rows:
+        excess = deletable - max_rows
         over = db.retention_rows(cutoff(watch_days), min(excess * 2, batch),
                                  oldest_first=True)
         capped = db.delete_rows(_doomed(over)[:excess])
         if capped < excess:
-            print(f"  ⚠️ 추적 {tracked_now:,}행 > 상한 {max_rows:,} 이지만 "
+            print(f"  ⚠️ 지울 수 있는 추적 {deletable:,}행 > 상한 {max_rows:,} 이지만 "
                   f"{capped:,}건만 지울 수 있다 — 나머지는 {watch_days}일 안이거나 "
                   f"악용 중이라 보존한다. 물량이 계속 늘면 risk.py 임계를 조여야 한다",
                   flush=True)
         elif capped:
-            print(f"  상한 초과 {capped:,}건 삭제 (추적 상한 {max_rows:,}행)", flush=True)
+            print(f"  상한 초과 {capped:,}건 삭제 (지울 수 있는 추적 행 상한 {max_rows:,}행)", flush=True)
+        counts = _counts(db)
 
-    tracked = _count(db, tracked=True)
-    remaining = _count(db)
-    print(f"  현황: 전체 {remaining:,} · 추적 {tracked:,} · 상태없음 {remaining - tracked:,} "
+    print(f"  현황: 전체 {counts['total']:,} · 추적 {counts['tracked']:,}"
+          f"(알림 등급 · 공개 룰 · KEV {counts['protected']:,}) · 상태없음 {counts['total'] - counts['tracked']:,} "
           f"· 이번 삭제 {deleted_count + watch_count + purged_count + capped:,}", flush=True)
 
     return cleaned
 
 
-def _count(db, tracked: bool = False) -> int:
+def _counts(db) -> dict:
     try:
-        return db.count_rows(tracked=tracked)
+        return db.row_counts()
     except StoreError as e:
         print(f"  [!] 행 수 조회 실패(무시): {e}", flush=True)
-        return 0
+        return {"total": 0, "tracked": 0, "protected": 0}
 
 
 def main(data_dir: str = None):

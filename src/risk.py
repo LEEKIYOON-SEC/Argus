@@ -47,6 +47,7 @@ _TRIGGERS: Tuple[Trigger, ...] = (
     Trigger("ssvc_high", T2, "CISA SSVC 자동화 대량 공격 가능 + 완전 장악"),
     Trigger("epss_high", T2, "EPSS 상위 5% (p95+)"),
     Trigger("poc", T2, "PoC 공개 확인"),
+    Trigger("detection_rule", T2, "공개 탐지 · 차단 룰 확보 — 바로 탐지 · 차단 가능"),
     Trigger("unscored_major_cna", T2, "주요 벤더 신규 CVE · 점수 미부여 — 재평가 대기"),
 )
 
@@ -174,6 +175,8 @@ def evaluate(state: Dict) -> Verdict:
         fired.add("ssvc_high")
     if state.get("has_poc"):
         fired.add("poc")
+    if state.get("has_detection_rules"):
+        fired.add("detection_rule")
     if remote_unauth and weaponizable:
         fired.add("weaponizable_cwe")
     if cvss >= 9.0 and wide_open and (weaponizable or automatable or total_impact
