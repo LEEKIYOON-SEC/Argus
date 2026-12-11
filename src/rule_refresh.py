@@ -114,6 +114,9 @@ def without(rules, units) -> Dict:
     for key, value in rules.items():
         if key == "network":
             out[key] = [r for r in value or [] if isinstance(r, dict) and rule_license.unit_of(r) not in units]
+        elif isinstance(value, list):
+            kept = [r for r in rule_license.as_list(value) if rule_license.unit_of(r) not in units]
+            out[key] = kept or None
         elif isinstance(value, dict) and rule_license.unit_of(value) in units:
             out[key] = None
         else:
@@ -136,8 +139,7 @@ def found_labels(rules) -> List[str]:
         if label not in out:
             out.append(label)
     for key in rule_license.SINGLE_DETECTION_ENGINES:
-        rule = snap.get(key)
-        if isinstance(rule, dict):
+        for rule in rule_license.as_list(snap.get(key)):
             label = _title({**rule, "engine": rule.get("engine") or key})
             if label not in out:
                 out.append(label)
@@ -187,14 +189,17 @@ _SID = re.compile(r"\bsid\s*:\s*(\d+)")
 def detection_rules(snapshot) -> List[Dict]:
     snap = snapshot if isinstance(snapshot, dict) else {}
     out = [r for r in (snap.get("network") or []) if isinstance(r, dict)]
-    out += [snap[k] for k in rule_license.SINGLE_DETECTION_ENGINES if isinstance(snap.get(k), dict)]
+    for key in rule_license.SINGLE_DETECTION_ENGINES:
+        out += [r if r.get("engine") else {**r, "engine": key} for r in rule_license.as_list(snap.get(key))]
     return out
 
 
 def ident(rule: Dict) -> Tuple[str, str]:
     if (rule.get("engine") or "") == "yara":
         url = (rule.get("url") or "").split("#", 1)[0]
-        return "yara", re.sub(r"/blob/[^/]+/", "/", url)
+        path = re.sub(r"/blob/[^/]+/", "/", url)
+        m = _YARA_NAME.search(rule.get("code") or "")
+        return "yara", f"{path}#{m.group(1)}" if m else path
     return rule_key(rule)
 
 
@@ -306,7 +311,7 @@ def _describe(kind: str, pairs: List[Tuple[Optional[Dict], Dict]]) -> Dict:
             text = label + " (" + " / ".join(" ".join(x for x in (names, rev) if x) for rev, names in parts) + ")"
         shown = next((new for _old, new in pairs if "Suricata 7" in (new.get("source") or "")), first_new)
     else:
-        label = f"{_title(first_new)} {_name(first_new)}"
+        label = f"{_title(first_new)} {_name(first_new)}" + (" (Splunk 가 제거한 룰)" if rule_license.removed(first_new) else "")
         old = pairs[0][0]
         word = _VER_WORD.get(engine, "")
         old_v, new_v = (version(old) if old else ""), version(first_new)
@@ -334,7 +339,7 @@ def changes(old_snapshot, new_rules, built_at: str = "", quiet=frozenset()) -> L
             continue
         prev = old.get(ident(rule))
         if prev is None:
-            if not _new_enough(rule, built_at):
+            if not rule.get("code") or not _new_enough(rule, built_at):
                 continue
             kind = "added"
         else:

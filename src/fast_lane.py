@@ -182,8 +182,8 @@ def _advance_watermark(horizon: datetime.datetime,
     if new_mark < horizon:
         logger.info(f"실패 · 미처리 {len(failed_at) + len(deferred_at or {})}건 때문에 "
                     f"워터마크를 {new_mark:%m-%d %H:%M:%S}에서 멈춘다")
-    pstate.write_watermark(new_mark, failures=fails, quarantined=quarantined,
-                           rpd=rate_limit_manager.export_rpd_state())
+    pstate.write_watermark(new_mark, failures=fails, quarantined=quarantined)
+    pstate.merge_rpd_state(rate_limit_manager.take_rpd_delta())
 
 
 def run() -> None:

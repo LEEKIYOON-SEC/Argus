@@ -456,10 +456,33 @@
                 { kind: 'listing', url: URL.kev, basis: 'CVE ID' })];
   }
 
+  const asList = v => (Array.isArray(v) ? v.filter(r => r && typeof r === 'object') : (v && typeof v === 'object' ? [v] : []));
+
+  const ruleRemoved = r => !!r && r.engine === 'splunk' && String(r.url || '').includes('/removed/detections/');
+
   function ruleInfo(cve, engine) {
     const rules = cve.rules || {};
-    if (NETWORK.has(engine)) return (rules.network || []).filter(r => (r.engine || 'network') === engine);
-    return rules[engine] ? [rules[engine]] : [];
+    if (NETWORK.has(engine)) {
+      return (rules.network || []).filter(r => (r.engine || 'network') === engine || (r.also || []).includes(engine));
+    }
+    return asList(rules[engine]);
+  }
+
+  function sourceFor(rule, engine) {
+    const r = rule || {};
+    const s = String(r.source || '');
+    if (!r.engine || r.engine === engine) return s;
+    const from = engineInfo(r.engine).label;
+    return s.startsWith(from) ? engineInfo(engine).label + s.slice(from.length) : s;
+  }
+
+  function ruleLabel(rule) {
+    const r = rule || {};
+    const labels = [r.engine, ...(Array.isArray(r.also) ? r.also : [])].filter(Boolean).map(e => engineInfo(e).label);
+    if (labels.length > 1 && labels.every(l => l.startsWith('Suricata '))) {
+      return 'Suricata ' + labels.map(l => l.slice('Suricata '.length)).sort().join(' · ');
+    }
+    return [...new Set(labels)].join(' · ') || engineInfo(r.engine).label;
   }
 
   function detectionRows(cve) {
@@ -471,22 +494,23 @@
       const info = engineInfo(engine);
       const bySource = new Map();
       for (const r of ruleInfo(cve, engine)) {
-        const sid = ruleSource(Object.assign({ engine }, r));
+        const sid = ruleSource(Object.assign({}, r, { engine }));
         if (!bySource.has(sid)) bySource.set(sid, []);
         bySource.get(sid).push(r);
       }
       if (!bySource.size) bySource.set(ENGINE_SID[engine] || null, []);
       for (const [sid, found] of bySource) {
         const first = found[0] || {};
-        const terms = ruleTerms(Object.assign({ engine }, first));
-        const link = ruleLink(Object.assign({ engine }, first), cve);
+        const terms = ruleTerms(Object.assign({}, first, { engine }));
+        const link = ruleLink(Object.assign({}, first, { engine }), cve);
         const url = link ? link.url : '';
+        const gone = found.filter(r => ruleRemoved(Object.assign({}, r, { engine }))).length;
         rows.push(row(info.label, 'hit', info.kind === 'check' ? '점검 템플릿' : found.length > 1 ? `룰 ${found.length}개` : '룰',
-                      { kind: info.kind, engine, url, basis: 'CVE ID', sid: sid || undefined, source_name: first.source || info.source,
-                        license: terms.license, author: first.author || '', count: found.length || 1,
+                      { kind: info.kind, engine, url, basis: 'CVE ID', sid: sid || undefined, source_name: sourceFor(first, engine) || info.source,
+                        license: terms.license, author: first.author || '', count: found.length || 1, removed: gone || undefined,
                         detail: info.kind === 'check'
                           ? '대상에 요청을 보내 취약 여부를 확인하는 템플릿입니다. 공격 탐지 룰이 아니며 공격에도 쓰일 수 있습니다'
-                          : '' }));
+                          : gone ? `${gone === found.length ? '' : `${found.length}개 중 `}${gone}개는 Splunk 가 ESCU 에서 뺀 룰입니다(참고용)` : '' }));
       }
     }
     if (!rows.length) {
@@ -848,8 +872,10 @@
     const r = (cve && cve.rules) || {};
     const seen = new Set();
     for (const k of SINGLE_RULE_KEYS) {
-      const s = r[k] ? ruleSource(Object.assign({ engine: k }, r[k])) : null;
-      if (s) seen.add(s);
+      for (const one of asList(r[k])) {
+        const s = ruleSource(Object.assign({ engine: k }, one));
+        if (s) seen.add(s);
+      }
     }
     for (const n of r.network || []) {
       const s = ruleSource(n);
@@ -868,7 +894,7 @@
 
   return {
     EPSS_P_HIGH, EPSS_SCORE_HIGH, CVSS_CRITICAL, URL, ENGINES, ENGINE_ORDER, RULE_FAMILIES, SINGLE_RULE_KEYS, engineInfo, RULE_LICENSE,
-    ruleSource, ruleTerms,
+    ruleSource, ruleTerms, ruleLabel, asList, ruleRemoved,
     ET_FILES, ruleSid, ruleLink,
     SIGNALS, SIGNAL, SIGNAL_BY_KEY, CORRELATIONS, CORRELATION, REASON, SID, ENGINE_SID,
     scoreFacts, epssHigh, patchState, hasFix, fixedVersions, detectionEngines, ruleEngines, ruleFamilies, hasCheckTemplate,

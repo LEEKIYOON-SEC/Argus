@@ -35,6 +35,10 @@ def _read_state() -> Dict:
             return state
         logger.info("DB에 파이프라인 상태 없음 → 파일에서 이어받기 시도")
 
+    return _read_file()
+
+
+def _read_file() -> Dict:
     try:
         with open(_STATE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -43,14 +47,20 @@ def _read_state() -> Dict:
         return {}
 
 
-def _write_state(payload: Dict) -> None:
+def _write_state(changes: Dict) -> None:
     db = _db()
-    if db is not None and db.set_pipeline_state(payload):
+    if db is not None and db.set_pipeline_state(changes):
         return
+    data = _read_file()
+    for key, value in changes.items():
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
     try:
         os.makedirs(os.path.dirname(_STATE_PATH), exist_ok=True)
         with open(_STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=1, sort_keys=True)
+            json.dump(data, f, indent=1, sort_keys=True)
     except OSError as e:
         logger.warning(f"상태 파일 저장 실패: {e}")
 
@@ -102,16 +112,10 @@ def active_quarantine(quarantined: Dict[str, str], retry_after_hours: int) -> Se
 
 def write_watermark(dt_utc: datetime.datetime,
                     failures: Optional[Dict[str, int]] = None,
-                    quarantined: Optional[Dict[str, str]] = None,
-                    rpd: Optional[Dict[str, Dict[str, int]]] = None) -> None:
-    payload = _read_state()
-    payload["last_processed_until"] = dt_utc.astimezone(pytz.UTC).isoformat()
-    for key, value in (("failures", failures), ("quarantined", quarantined)):
-        payload[key] = value or None
-    if rpd is not None:
-        payload["rpd"] = rpd or None
-    _write_state(payload)
-    logger.info(f"워터마크 저장: {payload['last_processed_until']}")
+                    quarantined: Optional[Dict[str, str]] = None) -> None:
+    mark = dt_utc.astimezone(pytz.UTC).isoformat()
+    _write_state({"last_processed_until": mark, "failures": failures or None, "quarantined": quarantined or None})
+    logger.info(f"워터마크 저장: {mark}")
 
 
 def read_backfill_cursor() -> str:
@@ -120,16 +124,32 @@ def read_backfill_cursor() -> str:
 
 
 def write_backfill_cursor(after: str) -> None:
-    data = _read_state()
-    data["translation_scan_after"] = str(after or "")
-    data.pop("translation_scan_offset", None)
-    _write_state(data)
+    _write_state({"translation_scan_after": str(after or ""), "translation_scan_offset": None})
 
 
-def write_rpd_state(rpd: Dict[str, Dict[str, int]]) -> None:
-    data = _read_state()
-    data["rpd"] = rpd or None
-    _write_state(data)
+_RPD_KEEP_HOURS = 25
+
+
+def merge_rpd_state(delta: Dict[str, Dict[str, int]],
+                    now: Optional[datetime.datetime] = None) -> None:
+    grown = {api: {k: int(v) for k, v in (b or {}).items() if isinstance(v, (int, float)) and int(v) > 0}
+             for api, b in (delta or {}).items() if isinstance(b, dict)}
+    grown = {api: b for api, b in grown.items() if b}
+    if not grown:
+        return
+    cutoff = ((now or datetime.datetime.now(pytz.UTC)).astimezone(pytz.UTC)
+              - datetime.timedelta(hours=_RPD_KEEP_HOURS)).strftime("%Y-%m-%dT%H")
+    stored = read_rpd_state()
+    merged: Dict[str, Dict[str, int]] = {}
+    for api in set(stored) | set(grown):
+        buckets = {str(k): int(v) for k, v in (stored.get(api) or {}).items()
+                   if isinstance(v, (int, float)) and int(v) > 0} if isinstance(stored.get(api), dict) else {}
+        for key, count in grown.get(api, {}).items():
+            buckets[key] = buckets.get(key, 0) + count
+        buckets = {k: v for k, v in buckets.items() if k >= cutoff}
+        if buckets:
+            merged[api] = buckets
+    _write_state({"rpd": merged or None})
 
 
 def read_rule_update_baseline() -> str:
@@ -138,9 +158,7 @@ def read_rule_update_baseline() -> str:
 
 
 def write_rule_update_baseline(built_at: str) -> None:
-    data = _read_state()
-    data["rule_update_baseline"] = built_at
-    _write_state(data)
+    _write_state({"rule_update_baseline": built_at})
 
 
 def read_rule_window_baseline() -> str:
@@ -149,9 +167,7 @@ def read_rule_window_baseline() -> str:
 
 
 def write_rule_window_baseline(at: str) -> None:
-    data = _read_state()
-    data["rule_window_baseline"] = at
-    _write_state(data)
+    _write_state({"rule_window_baseline": at})
 
 
 def read_rule_units_seen() -> Dict[str, str]:
@@ -160,6 +176,4 @@ def read_rule_units_seen() -> Dict[str, str]:
 
 
 def write_rule_units_seen(seen: Dict[str, str]) -> None:
-    data = _read_state()
-    data["rule_units_seen"] = dict(seen)
-    _write_state(data)
+    _write_state({"rule_units_seen": dict(seen)})

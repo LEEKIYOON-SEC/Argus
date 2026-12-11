@@ -1,5 +1,5 @@
 import re
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 SOURCES = {
     "sigma": {"license": "DRL 1.1", "license_url": "https://github.com/SigmaHQ/Detection-Rule-License"},
@@ -54,6 +54,18 @@ def source_of(rule: Dict) -> Optional[str]:
 
 def unit_of(rule: Dict) -> str:
     return SOURCE_UNITS.get(rule.get("source") or "") or str(rule.get("engine") or "")
+
+
+def as_list(value) -> List[Dict]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [r for r in value if isinstance(r, dict)]
+    return []
+
+
+def removed(rule: Dict) -> bool:
+    return (rule.get("engine") or "") == "splunk" and "/removed/detections/" in str(rule.get("url") or "")
 
 
 def repo_of(url: str) -> str:

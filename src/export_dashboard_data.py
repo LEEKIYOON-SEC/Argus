@@ -194,6 +194,28 @@ def refresh_attention(entries: list, originals=None) -> Optional[tuple]:
     return named, counted, worded
 
 
+def merge_flavors(network):
+    if not isinstance(network, list):
+        return network
+    twins = {}
+    for r in network:
+        if isinstance(r, dict) and r.get("engine") == "suricata7" and r.get("code"):
+            twins.setdefault((rule_license.source_of(r), r["code"]), r)
+    hits = set()
+    kept = []
+    for r in network:
+        twin = None
+        if isinstance(r, dict) and r.get("engine") == "suricata5" and r.get("code"):
+            twin = twins.get((rule_license.source_of(r), r["code"]))
+        if twin is not None:
+            hits.add(id(twin))
+            continue
+        kept.append(r)
+    if not hits:
+        return network
+    return [dict(r, also=sorted(set(r.get("also") or []) | {"suricata5"})) if id(r) in hits else r for r in kept]
+
+
 def normalize_rules(entries: list) -> int:
     changed = 0
     for e in entries:
@@ -201,6 +223,11 @@ def normalize_rules(entries: list) -> int:
         if not isinstance(rules, dict) or not rules:
             continue
         fixed = {k: _credited(v, drop_code=k in LINK_ONLY_ENGINES) for k, v in rules.items() if v}
+        for key in rule_license.SINGLE_DETECTION_ENGINES:
+            if isinstance(fixed.get(key), dict):
+                fixed[key] = [fixed[key]]
+        if "network" in fixed:
+            fixed["network"] = merge_flavors(fixed["network"])
         if fixed != rules:
             e["rules"] = fixed
             changed += 1

@@ -161,19 +161,20 @@ def _pack(entry: Dict) -> Dict:
 Pick = Tuple[Dict, Dict]
 
 
-def _choose(entries: List[Dict]) -> Tuple[List[Pick], Dict[str, Pick]]:
+def _choose(entries: List[Dict]) -> Tuple[List[Pick], Dict[str, List[Pick]]]:
     queues: Dict[str, List[Pick]] = {}
-    single: Dict[str, Pick] = {}
+    single: Dict[str, List[Pick]] = {}
     for entry in entries:
         engine = entry.get("engine", "")
         packed = _pack(entry)
-        if packed.get("link_only"):
-            single.setdefault(engine, (entry, packed))
+        if engine in rule_license.SINGLE_DETECTION_ENGINES:
+            single.setdefault(engine, []).append((entry, packed))
+        elif packed.get("link_only"):
+            single.setdefault(engine, [(entry, packed)])
         elif engine in rule_license.NETWORK_ENGINES:
             queues.setdefault(engine, []).append((entry, packed))
-        elif engine in rule_license.SINGLE_DETECTION_ENGINES:
-            if engine not in single or single[engine][1].get("link_only"):
-                single[engine] = (entry, packed)
+    for picks in single.values():
+        picks.sort(key=lambda pick: (bool(pick[1].get("link_only")), rule_license.removed(pick[0])))
     return [pick for queue in queues.values() for pick in queue], single
 
 
@@ -233,16 +234,19 @@ class RuleManager:
                 rules["network"].append({**packed, "code": code})
             else:
                 missed += 1
-        for engine, (entry, packed) in single.items():
-            if packed.get("link_only"):
-                rules[engine] = packed
-                continue
-            code = _fetch_text(entry)
-            if code:
-                rules[engine] = {**packed, "code": code,
-                                 "author": packed["author"] or author_of(code)}
-            else:
-                missed += 1
+        for engine, picks in single.items():
+            found_here: List[Dict] = []
+            for entry, packed in picks:
+                if packed.get("link_only"):
+                    found_here.append(packed)
+                    continue
+                code = _fetch_text(entry)
+                if code:
+                    found_here.append({**packed, "code": code, "author": packed["author"] or author_of(code)})
+                else:
+                    missed += 1
+            if found_here:
+                rules[engine] = found_here if engine in rule_license.SINGLE_DETECTION_ENGINES else found_here[0]
 
         if missed:
             logger.warning(f"  {cve_id}: 색인에 있는 룰 {missed}건의 원문을 받지 못했다 "
@@ -259,9 +263,9 @@ class RuleManager:
 
 def missing(cve_id: str, snapshot) -> bool:
     network, single = _choose(RuleManager.lookup(cve_id))
-    picks = [entry for entry, _ in network + list(single.values())]
+    picks = [entry for entry, _ in network + [pick for group in single.values() for pick in group]]
     snap = snapshot if isinstance(snapshot, dict) else {}
-    singles = [r for k, r in snap.items() if k != "network" and isinstance(r, dict)]
+    singles = [r for k, v in snap.items() if k != "network" for r in rule_license.as_list(v)]
     have = {rule_key(r): r for r in [r for r in (snap.get("network") or []) if isinstance(r, dict)] + singles}
     for entry in picks:
         old = have.get(rule_key(entry))

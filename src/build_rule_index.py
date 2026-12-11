@@ -49,11 +49,14 @@ def cves_in(text: str, *forms: Pattern) -> Set[str]:
     return found
 
 
-_GROUP_CAP = {"vulncheck": 20}
-
-
 def _cap_group(entry: Dict) -> Tuple[str, str]:
-    return str(entry.get("engine") or ""), rule_license.SOURCE_UNITS.get(entry.get("source") or "", "")
+    return str(entry.get("engine") or ""), rule_license.source_of(entry) or ""
+
+
+def _limit(group: Tuple[str, str]) -> Optional[int]:
+    if group[0] in rule_license.NETWORK_ENGINES or group[0] in rule_license.SINGLE_DETECTION_ENGINES:
+        return None
+    return MAX_PER_ENGINE
 
 
 def _add(index: Dict[str, List[Dict]], cve: str, entry: Dict) -> None:
@@ -62,7 +65,8 @@ def _add(index: Dict[str, List[Dict]], cve: str, entry: Dict) -> None:
     same = [e for e in bucket if _cap_group(e) == group]
     if any(e.get("path") == entry.get("path") for e in same):
         return
-    if len(same) >= _GROUP_CAP.get(group[1], MAX_PER_ENGINE):
+    limit = _limit(group)
+    if limit is not None and len(same) >= limit:
         return
     bucket.append(entry)
 
@@ -93,8 +97,9 @@ def collect_sigma(index: Dict[str, List[Dict]]) -> Set[str]:
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             for member in tar.getmembers():
+                path = member.name.split("/", 1)[1] if "/" in member.name else member.name
                 if not (member.isfile() and member.name.endswith(".yml")
-                        and "/rules" in member.name):
+                        and path.split("/", 1)[0].startswith("rules")):
                     continue
                 f = tar.extractfile(member)
                 if not f:
@@ -103,7 +108,6 @@ def collect_sigma(index: Dict[str, List[Dict]]) -> Set[str]:
                 cves = cves_in(text, _TAG_CVE)
                 if not cves:
                     continue
-                path = member.name.split("/", 1)[1] if "/" in member.name else member.name
                 ver = version_of("sigma", text)
                 for cve in cves:
                     _add(index, cve, rule_license.apply({
