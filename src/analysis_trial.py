@@ -25,11 +25,13 @@ from report import analysis_inputs, compact, report_state
 LEVELS = ("minimal", "low", "medium", "high")
 GROUPS = ("KEV", "T0", "T1")
 OUT_FILE = "analysis-trials.json"
-SCHEMA = 1
+SCHEMA = 2
 PER_GROUP = int(os.environ.get("ANALYSIS_TRIAL_PER_GROUP", "10"))
 MAX_OUTPUT_TOKENS = int(os.environ.get("ANALYSIS_TRIAL_MAX_OUTPUT_TOKENS", "16384"))
 BUDGET_S = int(os.environ.get("ANALYSIS_TRIAL_BUDGET_S", "2100"))
 SEED = os.environ.get("ANALYSIS_TRIAL_SEED") or "argus-13"
+MODEL = (os.environ.get("ANALYSIS_TRIAL_MODEL") or "").strip()
+_REAL = ("done", "partial")
 
 
 def _now() -> str:
@@ -50,15 +52,43 @@ def pick_samples(candidates: Sequence[Tuple[str, str, bool]], per_group: int, se
     return out
 
 
-def quota() -> Dict[str, int]:
-    _model, key = config.ANALYSIS_MODELS[0]
-    return {"primary_left": rate_limit_manager.daily_headroom(key),
+def quota(key: str) -> Dict[str, int]:
+    return {"model_left": rate_limit_manager.daily_headroom(key),
             "total_left": sum(rate_limit_manager.daily_headroom(k) for _m, k in config.ANALYSIS_MODELS),
             "reserve": int(config.PERFORMANCE["analysis_refresh_reserve"])}
 
 
 def quota_allows(q: Dict[str, int], calls: int) -> bool:
-    return q["primary_left"] >= calls and q["total_left"] - calls >= q["reserve"]
+    return q["model_left"] >= calls and q["total_left"] - calls >= q["reserve"]
+
+
+def real_runs(previous: Optional[Dict]) -> List[Dict]:
+    if not isinstance(previous, dict):
+        return []
+    others = previous.get("other_runs")
+    runs = [previous] + (list(others.values()) if isinstance(others, dict) else [])
+    return [{k: v for k, v in r.items() if k != "other_runs"} for r in runs
+            if isinstance(r, dict) and r.get("model") and r.get("status") in _REAL]
+
+
+def newest_by_model(runs: List[Dict]) -> Dict[str, Dict]:
+    kept: Dict[str, Dict] = {}
+    for r in runs:
+        name = r["model"]
+        if name not in kept or str(r.get("generated_at") or "") > str(kept[name].get("generated_at") or ""):
+            kept[name] = r
+    return kept
+
+
+def reused_samples(runs: List[Dict], per_group: int) -> Tuple[List[Tuple[str, str]], str]:
+    for r in sorted(runs, key=lambda r: str(r.get("generated_at") or ""), reverse=True):
+        if r.get("seed") != SEED or r.get("per_group") != per_group:
+            continue
+        picked = [(s["id"], s["group"]) for s in r.get("samples") or []
+                  if isinstance(s, dict) and s.get("id") and s.get("group") in GROUPS]
+        if picked:
+            return picked, f"{r['model']} {r.get('generated_at') or ''}".strip()
+    return [], ""
 
 
 def one_call(an: Analyzer, state: Dict, facts: str, table) -> Dict:
@@ -133,27 +163,45 @@ def write(result: Dict) -> str:
 
 
 def run(db, dry_run: bool = False, per_group: int = PER_GROUP, budget_s: int = BUDGET_S,
-        clock=time.time) -> Dict:
+        clock=time.time, model: str = "", previous: Optional[Dict] = None) -> Dict:
+    model = model or config.ANALYSIS_MODELS[0][0]
+    earlier = real_runs(previous)
+    result = _trial(db, dry_run, per_group, budget_s, clock, model, earlier)
+    replaced = result["status"] in _REAL
+    result["other_runs"] = newest_by_model([r for r in earlier if not (replaced and r["model"] == model)])
+    return result
+
+
+def _trial(db, dry_run: bool, per_group: int, budget_s: int, clock, model: str, earlier: List[Dict]) -> Dict:
     started = clock()
-    model, key = config.ANALYSIS_MODELS[0]
     result: Dict = {"schema": SCHEMA, "generated_at": _now(), "status": "", "reason": "", "model": model,
                     "levels": list(LEVELS), "max_output_tokens": MAX_OUTPUT_TOKENS, "rule": analysis_check.ANALYSIS_RULE,
                     "seed": SEED, "per_group": per_group, "dry_run": dry_run, "saved": False,
-                    "samples": [], "results": [], "summary": {}}
+                    "samples_from": "", "samples": [], "results": [], "summary": {}}
+    key = dict(config.ANALYSIS_MODELS).get(model)
+    if not key:
+        result.update(status="skipped", reason=f"분석 모델이 아니다 — 쓸 수 있는 값: "
+                                               f"{', '.join(m for m, _k in config.ANALYSIS_MODELS)}")
+        return result
     table = analysis_check.table()
     if table is None:
         result.update(status="skipped", reason="ATT&CK 표(data/attack_techniques.json)가 없어 검증할 수 없다")
         return result
     rate_limit_manager.import_rpd_state(pstate.read_rpd_state())
-    samples = pick_samples(db.analysis_trial_ids(), per_group, SEED)
+    samples, source = reused_samples(earlier, per_group)
+    if samples:
+        result["samples_from"] = f"지난 시험({source})"
+    else:
+        samples = pick_samples(db.analysis_trial_ids(), per_group, SEED)
+        result["samples_from"] = f"시드 {SEED}"
     planned = len(samples) * len(LEVELS)
     result["planned_calls"] = planned
-    result["quota_before"] = before = quota()
+    result["quota_before"] = before = quota(key)
     if not samples:
         result.update(status="skipped", reason="표본 후보가 없다")
         return result
     if not dry_run and not quota_allows(before, planned):
-        result.update(status="skipped", reason=f"하루 한도가 모자란다 — 1차 모델 남은 {before['primary_left']}회 · 두 모델 합 "
+        result.update(status="skipped", reason=f"하루 한도가 모자란다 — {model} 남은 {before['model_left']}회 · 두 모델 합 "
                                                f"{before['total_left']}회, 이번 {planned}회를 쓰고도 새 알림 몫 {before['reserve']}회가 남아야 한다")
         return result
 
@@ -183,7 +231,7 @@ def run(db, dry_run: bool = False, per_group: int = PER_GROUP, budget_s: int = B
                 if clock() - started > budget_s:
                     stop = f"시간 예산({budget_s}초)에 닿아 멈췄다"
                     break
-                if not quota_allows(quota(), 1):
+                if not quota_allows(quota(key), 1):
                     stop = "하루 한도가 새 알림 몫까지 내려와 멈췄다"
                     break
                 try:
@@ -200,7 +248,7 @@ def run(db, dry_run: bool = False, per_group: int = PER_GROUP, budget_s: int = B
         if not dry_run:
             pstate.merge_rpd_state(rate_limit_manager.take_rpd_delta())
     result["calls"] = len(result["results"])
-    result["quota_after"] = quota()
+    result["quota_after"] = quota(key)
     result["seconds"] = round(clock() - started, 1)
     result["summary"] = summarize(result["results"])
     if dry_run:
@@ -210,15 +258,28 @@ def run(db, dry_run: bool = False, per_group: int = PER_GROUP, budget_s: int = B
     return result
 
 
+def published() -> Optional[Dict]:
+    try:
+        data = pages.fetch_published(OUT_FILE)
+        loaded = json.loads(data.decode("utf-8")) if data else None
+    except Exception as e:
+        logger.warning(f"사이트의 지난 시험 결과를 읽지 못했다 — 표본을 새로 뽑고 이번 결과만 남는다: {e}")
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 def main(argv: List[str]) -> int:
     from store import create_store
     dry_run = "--dry-run" in argv
-    logger.info(f"AI 분석 생각 설정 시험 — 무리마다 {PER_GROUP}건 × 단계 {len(LEVELS)}개"
+    model = MODEL or config.ANALYSIS_MODELS[0][0]
+    logger.info(f"AI 분석 생각 설정 시험 — {model} · 무리마다 {PER_GROUP}건 × 단계 {len(LEVELS)}개"
                 + (" (dry-run: 모델을 부르지 않는다)" if dry_run else ""))
-    result = run(create_store(), dry_run=dry_run)
+    result = run(create_store(), dry_run=dry_run, model=model, previous=published())
     path = write(result)
-    logger.info(f"시험 {result['status']}{' — ' + result['reason'] if result['reason'] else ''} · 호출 "
-                f"{result.get('calls', 0)}/{result.get('planned_calls', 0)}회 → {path}")
+    logger.info(f"시험 {result['status']}{' — ' + result['reason'] if result['reason'] else ''} · 표본 "
+                f"{result.get('samples_from') or '-'} · 호출 {result.get('calls', 0)}/{result.get('planned_calls', 0)}회 → {path}")
+    if result.get("other_runs"):
+        logger.info("  지난 시험도 남긴다: " + " · ".join(f"{m} {r.get('generated_at')}" for m, r in result["other_runs"].items()))
     for level, s in result["summary"].items():
         logger.info(f"  {level}: 쓸 만함 {s['usable']}/{s['calls']} · 끊김 {s['max_tokens']} · 시간 중앙 {s['seconds_median']}초 · "
                     f"생각 중앙 {s['thoughts_median']} · 출력 중앙 {s['output_median']} 토큰 · 검증이 고친 곳 {s['fixes_total']}")

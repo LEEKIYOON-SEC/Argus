@@ -29,6 +29,13 @@ on:
         description: 'backfill-cvss · restore-titles · backfill-rules: 계산만 하고 저장하지 않기 · analysis-trial: 모델을 부르지 않기'
         type: boolean
         default: false
+      trial_model:
+        description: 'analysis-trial: 시험할 분석 모델'
+        type: choice
+        default: 'gemini-3.1-flash-lite'
+        options:
+          - gemini-3.1-flash-lite
+          - gemini-3.5-flash-lite
 
 permissions:
   contents: read
@@ -202,6 +209,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ANALYSIS_TRIAL_BUDGET_S: '2100'
+          ANALYSIS_TRIAL_MODEL: ${{ inputs.trial_model }}
         run: python src/analysis_trial.py ${{ inputs.dry_run && '--dry-run' || '' }}
 
       - name: Backfill affected vendors

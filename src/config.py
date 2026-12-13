@@ -41,6 +41,9 @@ class ArgusConfig:
         "top_p": 0.9,
         "max_output_tokens": 4096,
         "thinking_level": None,
+        "by_model": {
+            "gemini-3.5-flash-lite": {"thinking_level": "medium", "max_output_tokens": 8192},
+        },
     }
 
     PERFORMANCE = {
