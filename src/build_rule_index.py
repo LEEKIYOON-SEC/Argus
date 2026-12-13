@@ -6,10 +6,13 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tarfile
+import tempfile
+import tomllib
 import zipfile
-from typing import Dict, List, Optional, Pattern, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Pattern, Set, Tuple
 
 import requests
 
@@ -27,7 +30,7 @@ _OUT = os.path.join(_DATA, "detection-rules.json")
 _TIMEOUT = 180
 
 ALL_ENGINES = frozenset(("sigma", "nuclei", "splunk", "yara", "snort2", "snort3", "suricata5", "suricata7")
-                        + rule_license.CROWDSEC_ENGINES)
+                        + rule_license.CROWDSEC_ENGINES + rule_license.SIEM_ENGINES)
 ALL_UNITS = ALL_ENGINES | frozenset(rule_license.SOURCE_UNITS.values())
 
 
@@ -468,6 +471,153 @@ def collect_crowdsec(index: Dict[str, List[Dict]]) -> Set[str]:
     return done
 
 
+_GIT_TIMEOUT = 900
+_GIT_MAX_FILE = 512 * 1024
+
+
+def _git(args: List[str], cwd: Optional[str] = None) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, timeout=_GIT_TIMEOUT,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def sparse_files(url: str, patterns, dest: str) -> Iterator[Tuple[str, str]]:
+    _git(["clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", url, dest])
+    _git(["sparse-checkout", "set", "--no-cone", *patterns], cwd=dest)
+    for root, dirs, files in os.walk(dest):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, dest).replace(os.sep, "/")
+            if "/_deprecated/" in f"/{rel}" or os.path.getsize(full) > _GIT_MAX_FILE:
+                continue
+            with open(full, encoding="utf-8", errors="ignore") as f:
+                yield rel, f.read()
+
+
+_CVE_FIXES = {("sentinel", "Flash-CVE-2018-4848", "CVE-2018-4848"): "CVE-2018-4878"}
+
+
+def _fixed(source: str, name: str, cves: Set[str]) -> Set[str]:
+    return {_CVE_FIXES.get((source, name, c), c) for c in cves}
+
+
+_YAML_KEY = re.compile(r"^([A-Za-z_][\w-]*)\s*:", re.M)
+
+
+def yaml_top(text: str, key: str) -> str:
+    for m in _YAML_KEY.finditer(text):
+        if m.group(1) == key:
+            nxt = _YAML_KEY.search(text, m.end())
+            return text[m.end():nxt.start() if nxt else len(text)]
+    return ""
+
+
+def sentinel_rule(text: str) -> Optional[Tuple[str, Set[str]]]:
+    if not yaml_top(text, "query").strip():
+        return None
+    name = " ".join(yaml_top(text, "name").split()).strip("'\"")
+    return name, _fixed("sentinel", name, cves_in(name + "\n" + yaml_top(text, "tags")))
+
+
+def _elastic_date(meta: Dict) -> str:
+    dates = [str(meta.get(k) or "").replace("/", "-") for k in ("creation_date", "updated_date")]
+    return max((d for d in dates if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)), default="")
+
+
+def elastic_rule(text: str) -> Optional[Tuple[str, Set[str], str]]:
+    try:
+        doc = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return None
+    meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+    if meta.get("maturity") == "deprecated":
+        return None
+    rule = doc.get("rule") if isinstance(doc.get("rule"), dict) else doc.get("hunt")
+    if not isinstance(rule, dict):
+        return None
+    name = str(rule.get("name") or "")
+    tags = " ".join(str(t) for t in rule.get("tags") or [] if isinstance(t, str))
+    return name, _fixed("elastic", name, cves_in(name + "\n" + tags)), _elastic_date(meta)
+
+
+_YARAL_RULE = re.compile(r"\brule\s+([A-Za-z0-9_]+)\s*\{")
+_YARAL_META = re.compile(r"\bmeta\s*:(.*?)\n\s*(?:events|match|outcome|condition|options)\s*:", re.S)
+
+
+def secops_rule(text: str) -> Optional[Tuple[str, Set[str]]]:
+    m = _YARAL_RULE.search(text)
+    if not m:
+        return None
+    meta = _YARAL_META.search(text)
+    fields = dict(re.findall(r'^\s*([A-Za-z_]+)\s*=\s*"([^"]*)"', meta.group(1), re.M)) if meta else {}
+    name = fields.get("rule_name") or m.group(1)
+    return name, _fixed("secops", name, cves_in(" ".join((m.group(1), fields.get("rule_name", ""), fields.get("tags", ""))),
+                                                _NAME_CVE))
+
+
+_SIEM = (
+    {"engine": "sentinel", "source": "Microsoft Sentinel", "repo": "Azure/Azure-Sentinel", "ref": "master",
+     "patterns": ("/Detections/**/*.yaml", "/Hunting Queries/**/*.yaml",
+                  "/Solutions/*/Analytic*/**/*.yaml", "/Solutions/*/Hunting*/**/*.yaml")},
+    {"engine": "secops", "source": "Google SecOps", "repo": "chronicle/detection-rules", "ref": "main",
+     "patterns": ("/rules/**/*.yaral",)},
+    {"engine": "elastic", "source": "Elastic", "repo": "elastic/detection-rules", "ref": "main",
+     "patterns": ("/rules/**/*.toml", "/rules_building_block/**/*.toml", "/hunting/**/*.toml")},
+)
+
+
+def _siem_entry(src: Dict, path: str, text: str) -> Optional[Tuple[Set[str], Dict]]:
+    engine = src["engine"]
+    entry = {"engine": engine, "source": src["source"], "path": path,
+             "url": f"https://github.com/{src['repo']}/blob/{src['ref']}/{path}"}
+    if engine == "elastic":
+        parsed = elastic_rule(text)
+        if parsed is None:
+            return None
+        name, cves, date = parsed
+        if date:
+            entry["date"] = date
+        if name:
+            entry["title"] = " ".join(name.split())[:200]
+        return cves, entry
+    parsed = sentinel_rule(text) if engine == "sentinel" else secops_rule(text)
+    if parsed is None:
+        return None
+    body = text.strip("\r\n")
+    entry.update({"ver": version_of(engine, body), "code": rule_manager.clip(body)})
+    return parsed[1], entry
+
+
+def collect_siem(index: Dict[str, List[Dict]], fetch=sparse_files) -> Set[str]:
+    done: Set[str] = set()
+    for src in _SIEM:
+        files = n = 0
+        rules = set()
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"argus-{src['engine']}-") as tmp:
+                for path, text in fetch(f"https://github.com/{src['repo']}.git", src["patterns"], os.path.join(tmp, "repo")):
+                    files += 1
+                    got = _siem_entry(src, path, text)
+                    if not got or not got[0]:
+                        continue
+                    cves, entry = got
+                    rules.add(path)
+                    for cve in sorted(cves):
+                        _add(index, cve, rule_license.apply(entry))
+                        n += 1
+        except (OSError, subprocess.SubprocessError) as e:
+            detail = getattr(e, "stderr", b"") or b""
+            reason = (detail.decode("utf-8", "ignore") if isinstance(detail, bytes) else str(detail)).strip()
+            logger.warning(f"  ⚠️ {src['source']} 받기 실패 → 직전 색인에서 이월: {e} {reason[:300]}")
+            continue
+        if not files:
+            logger.warning(f"  ⚠️ {src['source']}: 받은 룰 파일이 없다(폴더 구성이 바뀌었는지 확인) → 직전 색인에서 이월")
+            continue
+        done.add(src["engine"])
+        logger.info(f"  ✅ {src['source']}: 룰 파일 {files:,}개 · CVE 를 맡는 룰 {len(rules)}개 · {n}개 매핑")
+    return done
+
+
 def load_previous() -> Dict[str, List[Dict]]:
     try:
         payload = pages.fetch_published_json("detection-rules.json", timeout=_TIMEOUT)
@@ -499,7 +649,7 @@ def carry_missing(index: Dict[str, List[Dict]], prev: Dict[str, List[Dict]],
 
 
 COLLECTORS = (collect_nuclei, collect_sigma, collect_network, collect_splunk, collect_yara,
-              collect_vulncheck, collect_crowdsec)
+              collect_vulncheck, collect_crowdsec, collect_siem)
 
 
 def main() -> int:
@@ -541,7 +691,8 @@ def main() -> int:
     payload = {
         "_source": "SigmaHQ · Emerging Threats Open · Snort Community · "
                    "nuclei-templates · Splunk ESCU · YARA Forge · "
-                   "VulnCheck Initial Access Community · CrowdSec Hub",
+                   "VulnCheck Initial Access Community · CrowdSec Hub · "
+                   "Microsoft Sentinel · Google SecOps · Elastic detection-rules",
         "_license": "항목마다 license 필드 참조(src/rule_license.py) — 재게시 시 출처 · author · "
                     "라이선스 고지를 함께 싣고, link_only 항목은 본문을 싣지 않는다",
         "licenses": rule_license.SOURCES,

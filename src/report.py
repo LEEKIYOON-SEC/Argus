@@ -2,6 +2,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 import analysis_check
+import lifecycle_facts
 import package_index
 import risk
 import rule_license
@@ -33,6 +34,15 @@ def compact(analysis: Optional[Dict]) -> Optional[Dict]:
     steps = [m for m in steps if m][:_MAX_MITIGATION]
     if steps:
         out["mitigation"] = steps
+    exploitation = _clip(analysis.get("exploitation"))
+    if exploitation:
+        out["exploitation"] = exploitation
+    for key, cap in (("exposure", analysis_check.MAX_EXPOSURE), ("detection", analysis_check.MAX_DETECTION)):
+        value = analysis.get(key)
+        items = [_clip(m, analysis_check.MAX_MITIGATION_TEXT) for m in (value if isinstance(value, list) else [])]
+        items = [m for m in items if m][:cap]
+        if items:
+            out[key] = items
     return out or None
 
 
@@ -49,15 +59,20 @@ _NET_SOURCE = rule_license.SOURCE_NAMES
 _CROWDSEC_BRIEF = (("crowdsec_appsec", "CrowdSec AppSec (WAF virtual patch)"), ("crowdsec_scenario", "CrowdSec scenario"))
 
 
+_SIEM_BRIEF = (("sentinel", "Microsoft Sentinel (KQL)"), ("secops", "Google SecOps (YARA-L)"), ("elastic", "Elastic (link only)"))
+
+
 _SINGLE_NAME = {"sigma": (r"^title:\s*(.+)$",), "yara": (r"^\s*(?:private\s+|global\s+)*rule\s+(\w+)",),
-                "splunk": (r"^name:\s*(.+)$",)}
-_SINGLE_LABEL = {"sigma": "Sigma", "yara": "YARA", "splunk": "Splunk ESCU", **dict(_CROWDSEC_BRIEF)}
+                "splunk": (r"^name:\s*(.+)$",), "sentinel": (r"^name:\s*(.+)$",),
+                "secops": (r"^\s*rule_name\s*=\s*\"([^\"]+)\"", r"^\s*rule\s+(\w+)")}
+_SINGLE_LABEL = {"sigma": "Sigma", "yara": "YARA", "splunk": "Splunk ESCU", **dict(_CROWDSEC_BRIEF), **dict(_SIEM_BRIEF)}
 
 
 def _single_line(key: str, rule: Dict) -> str:
     code = rule.get("code")
     patterns = _SINGLE_NAME.get(key, (r"^description:\s*(.+)$", r"^name:\s*(.+)$"))
-    name = next((found for found in (_first(p, code) for p in patterns) if found), "") or _tail(rule.get("url"))
+    name = (next((found for found in (_first(p, code) for p in patterns) if found), "") or str(rule.get("title") or "")
+            or _tail(rule.get("url")))
     removed = " (removed from Splunk ESCU)" if rule_license.removed(rule) else ""
     return f"{_SINGLE_LABEL.get(key, key)}: {name}{removed}"
 
@@ -67,7 +82,7 @@ def rules_brief(rules: Optional[Dict]) -> List[str]:
         return []
     out: List[str] = []
     rest: List[str] = []
-    for key in ("sigma", "yara", "splunk") + tuple(k for k, _ in _CROWDSEC_BRIEF):
+    for key in ("sigma", "yara", "splunk") + tuple(k for k, _ in _CROWDSEC_BRIEF + _SIEM_BRIEF):
         lines = [_single_line(key, r) for r in rule_license.as_list(rules.get(key))]
         out += lines[:1]
         rest += lines[1:]
@@ -95,6 +110,26 @@ def rules_brief(rules: Optional[Dict]) -> List[str]:
     return out[:_MAX_RULE_LINES]
 
 
+def report_state(row: Dict) -> Dict:
+    state = row.get('last_alert_state') or {}
+    state.setdefault('id', row['id'])
+    state.setdefault('cvss', row.get('cvss_score') or 0.0)
+    state.setdefault('epss', row.get('epss_score') or 0.0)
+    state.setdefault('is_kev', bool(row.get('is_kev')))
+    state.setdefault('references', [])
+    state.setdefault('description', 'N/A')
+    state.setdefault('title', row['id'])
+    state.setdefault('title_ko', state.get('title') or row['id'])
+    return state
+
+
+def analysis_inputs(cve_data: Dict) -> Tuple[str, Dict, bool]:
+    rules, complete = RuleManager().search_public_only(cve_data['id'])
+    fixes = package_index.fixes_for(cve_data['id'])
+    facts = facts_of(cve_data, fixes, rules_brief(rules), lifecycle_facts.lines_for(cve_data, fixes))
+    return facts, rules, complete
+
+
 def make_analysis(cve_data: Dict, reason: str) -> Tuple[Optional[Dict], Optional[Dict]]:
     try:
         logger.info(f"AI 분석 시작: {cve_data['id']}")
@@ -103,7 +138,7 @@ def make_analysis(cve_data: Dict, reason: str) -> Tuple[Optional[Dict], Optional
             logger.error(f"{cve_data['id']} ATT&CK 표가 없어 분석을 검증할 수 없다 — 만들지 않는다")
             return None, None
 
-        rules, complete = RuleManager().search_public_only(cve_data['id'])
+        facts, rules, complete = analysis_inputs(cve_data)
         rules_info = None
         if rule_manager_index_ok() and complete:
             has_official = bool(
@@ -112,7 +147,6 @@ def make_analysis(cve_data: Dict, reason: str) -> Tuple[Optional[Dict], Optional
             )
             rules_info = {"has_official": has_official, "rules": rules}
 
-        facts = facts_of(cve_data, package_index.fixes_for(cve_data['id']), rules_brief(rules))
         raw = Analyzer().analyze_cve(cve_data, facts)
         if not raw:
             logger.warning(f"{cve_data['id']} 분석 결과가 비었다 — 저장하지 않는다")

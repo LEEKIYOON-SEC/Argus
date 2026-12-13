@@ -181,7 +181,8 @@ _NET_META = re.compile(r"\b(metadata|rev|reference|classtype|msg|target)\s*:\s*(
 _YARA_META = re.compile(r"\bmeta\s*:.*?(?=\bstrings\s*:|\bcondition\s*:)", re.S)
 _DATES = re.compile(r"(?:created_at|updated_at)\s+(\d{4})_(\d{2})_(\d{2})"
                     r"|^(?:date|modified|creation_date|modification_date)\s*:\s*['\"]?(\d{4})[-/](\d{2})[-/](\d{2})"
-                    r"|\b(?:date|modified)\s*=\s*\"(\d{4})[-/](\d{2})[-/](\d{2})", re.M)
+                    r"|\b(?:date|modified|created)\s*=\s*\"(\d{4})[-/](\d{2})[-/](\d{2})", re.M)
+_DAY = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _YARA_NAME = re.compile(r"^\s*(?:private\s+|global\s+)*rule\s+(\w+)", re.M)
 _SID = re.compile(r"\bsid\s*:\s*(\d+)")
 
@@ -213,6 +214,7 @@ def _block(text: str, key: str) -> str:
 
 
 _CROWDSEC_META = re.compile(r"^(?:description|labels|references)\s*:.*?(?=^\S|\Z)", re.M | re.S)
+_YARAL_EVENTS = re.compile(r"^[ \t]*events[ \t]*:", re.M)
 
 
 def _core(rule: Dict) -> str:
@@ -227,12 +229,17 @@ def _core(rule: Dict) -> str:
         return _norm(_YARA_META.sub("", code))
     if engine in rule_license.CROWDSEC_ENGINES:
         return _norm(_CROWDSEC_META.sub("", code))
+    if engine == "sentinel":
+        return _block(code, "query")
+    if engine == "secops":
+        m = _YARAL_EVENTS.search(code)
+        return _norm(code[m.start():] if m else code)
     return _norm(code)
 
 
 def _latest_date(rule: Dict) -> Optional[datetime.date]:
     found = []
-    for m in _DATES.finditer(rule.get("code") or ""):
+    for m in list(_DATES.finditer(rule.get("code") or "")) + list(_DAY.finditer(str(rule.get("date") or ""))):
         parts = [g for g in m.groups() if g]
         try:
             found.append(datetime.date(*map(int, parts[:3])))
@@ -271,6 +278,8 @@ def _group_key(rule: Dict) -> Tuple[str, ...]:
 
 def _name(rule: Dict) -> str:
     engine = rule.get("engine") or ""
+    if rule.get("title"):
+        return str(rule["title"])
     if engine == "yara":
         m = _YARA_NAME.search(rule.get("code") or "")
         if m:
@@ -279,7 +288,8 @@ def _name(rule: Dict) -> str:
     return os.path.splitext(base)[0] or engine
 
 
-_VER_WORD = {"sigma": "modified", "splunk": "version", "crowdsec_appsec": "version", "crowdsec_scenario": "version"}
+_VER_WORD = {"sigma": "modified", "splunk": "version", "crowdsec_appsec": "version", "crowdsec_scenario": "version",
+             "sentinel": "version", "secops": "version"}
 
 
 def _title(rule: Dict) -> str:
@@ -339,7 +349,7 @@ def changes(old_snapshot, new_rules, built_at: str = "", quiet=frozenset()) -> L
             continue
         prev = old.get(ident(rule))
         if prev is None:
-            if not rule.get("code") or not _new_enough(rule, built_at):
+            if not (rule.get("code") or rule.get("date")) or not _new_enough(rule, built_at):
                 continue
             kind = "added"
         else:

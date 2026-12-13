@@ -30,7 +30,7 @@ from store.base import SITE_DAYS
 from logger import logger
 from notifier import SlackNotifier
 from rate_limiter import (gemini_backoff, gemini_error_kind, rate_limit_manager)
-from report import make_analysis
+from report import make_analysis, report_state as _report_state
 from rule_manager import RuleManager
 from rule_manager import built_at as rule_manager_built_at
 from rule_manager import index_ok as rule_manager_index_ok
@@ -698,19 +698,6 @@ def check_for_official_rules(db: Store, notifier: SlackNotifier,
         logger.error(f"공식 룰 체크 프로세스 실패: {e}")
 
 
-def _report_state(row: Dict) -> Dict:
-    state = row.get('last_alert_state') or {}
-    state.setdefault('id', row['id'])
-    state.setdefault('cvss', row.get('cvss_score') or 0.0)
-    state.setdefault('epss', row.get('epss_score') or 0.0)
-    state.setdefault('is_kev', bool(row.get('is_kev')))
-    state.setdefault('references', [])
-    state.setdefault('description', 'N/A')
-    state.setdefault('title', row['id'])
-    state.setdefault('title_ko', state.get('title') or row['id'])
-    return state
-
-
 def _report_reason(state: Dict) -> str:
     return " · ".join(
         risk.TRIGGERS[k].label for k in (state.get('fired_triggers') or [])
@@ -807,19 +794,23 @@ def refresh_reports(db: Store, deadline_ts: float) -> int:
                     f"({perf['analysis_refresh_reserve']}회)만 남아 이번 회차는 쉰다")
         return 0
     cap = _REFRESH_COUNT_CAP
+    old_on = bool(perf.get("analysis_refresh_old", True))
+    upto = analysis_check.ANALYSIS_RULE if old_on else 1
+    paused = "" if old_on else " · 예전 판 다시 만들기는 꺼 둠(analysis_refresh_old)"
     try:
-        rows = db.get_analysis_refresh_candidates(limit=room, rule=analysis_check.ANALYSIS_RULE)
-        left = db.count_analysis_refresh(analysis_check.ANALYSIS_RULE, cap=cap) if rows else {}
+        rows = db.get_analysis_refresh_candidates(limit=room, rule=upto)
+        left = db.count_analysis_refresh(upto, cap=cap) if rows else {}
     except Exception as e:
         logger.warning(f"분석 다시 만들기 대상을 읽지 못했다 — 이번 회차는 쉰다: {e}")
         return 0
     if not rows:
-        logger.info("📝 분석 다시 만들기: 대상 없음")
+        logger.info(f"📝 분석 다시 만들기: 대상 없음{paused}")
         return 0
 
     stale, old = left.get('stale', 0), left.get('old', 0)
     more = "건 이상" if stale + old >= cap else "건"
-    logger.info(f"📝 분석 다시 만들기 대상 {len(rows)}건 (사이트에 보이는 행 — 근거 바뀜 {stale:,}건 · 예전 판 {old:,}{more} 남음)")
+    rest = f"근거 바뀜 {stale:,}건 · 예전 판 {old:,}{more} 남음" if old_on else f"근거 바뀜 {stale:,}{more} 남음{paused}"
+    logger.info(f"📝 분석 다시 만들기 대상 {len(rows)}건 (사이트에 보이는 행 — {rest})")
     made = failed_in_row = 0
     for row in rows:
         if time.time() > deadline_ts:

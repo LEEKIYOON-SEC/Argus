@@ -40,6 +40,7 @@ class ArgusConfig:
         "temperature": 0.3,
         "top_p": 0.9,
         "max_output_tokens": 4096,
+        "thinking_level": None,
     }
 
     PERFORMANCE = {
@@ -62,6 +63,7 @@ class ArgusConfig:
         "analysis_per_run": 100,
         "analysis_refresh_per_run": 20,
         "analysis_refresh_reserve": 300,
+        "analysis_refresh_old": False,
         "max_rule_recheck": 400,
         "max_rule_refresh": 400,
 

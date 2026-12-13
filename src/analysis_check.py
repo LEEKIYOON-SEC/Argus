@@ -11,12 +11,14 @@ from logger import logger
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATTACK_PATH = os.path.join(_ROOT, "data", "attack_techniques.json")
 
-ANALYSIS_RULE = 8
+ANALYSIS_RULE = 9
 EXPLOITATION_TRIGGERS = frozenset({"kev_ransomware", "kev", "vulncheck_kev", "ssvc_active"})
 EVIDENCE_TRIGGERS = EXPLOITATION_TRIGGERS | frozenset({"metasploit", "nuclei", "exploitdb"})
 MAX_STEPS = 4
 MAX_MITIGATION = 5
 MAX_MITIGATION_TEXT = 600
+MAX_EXPOSURE = 3
+MAX_DETECTION = 4
 _MAX_STEP_TEXT = 300
 _MAX_EXPLOITATION = 300
 
@@ -124,6 +126,19 @@ _COMPROMISE_WORD = re.compile(r"침해|징후|흔적|IoC|손상\s*여부|이상\
                               r"비정상적인?\s*(?:로그|계정|프로세스|활동|접근|파일|트래픽|재부팅)|악용\s*(?:여부|시도)", re.I)
 _CHECK_WORD = re.compile(r"점검|확인|조사|탐색|검토|모니터링|분석|살펴|감사")
 COMPROMISE_CHECK = "노출된 시스템의 로그, 예기치 않은 계정, 파일 또는 프로세스를 점검해 침해 흔적이 있는지 확인한다."
+_RULE_ITEM = re.compile(r"탐지\s*(?:룰|규칙)|시그니처|signature|(?<![A-Za-z])(?:Snort|Suricata|Sigma|YARA|Splunk|CrowdSec|SID"
+                        r"|Sentinel|SecOps|KQL|EQL)(?![A-Za-z])"
+                        r"|(?<![A-Za-z])Elastic\s*(?:Security|SIEM|탐지|룰|규칙|rule)", re.I)
+_SID_REF = re.compile(r"(?<![A-Za-z])sid\s*[:#]?\s*(\d{3,})", re.I)
+DETECTION_RULES = "위 '탐지 룰' 칸의 공개 탐지 룰을 보안 장비에 등록하고 탐지되는지 확인한다."
+_EOL_WORD = re.compile(r"지원(?:이|이\s*이미)?\s*(?:종료|중단|끝난|끝나)|(?<![A-Za-z])EOL(?![A-Za-z])|end[- ]of[- ](?:life|support|service)"
+                       r"|단종|수명\s*종료", re.I)
+_EOL_FACT = re.compile(r"지원 종료\(EOL|(?<![A-Za-z])EOL(?![A-Za-z])|end[- ]of[- ](?:life|support|service)"
+                       r"|no longer (?:supported|maintained|available|developed|updated)|not (?:been )?supported (?:since|by|anymore)"
+                       r"|unsupported (?:by|since|when assigned|versions?|products?|releases?)|discontinued|defunct|out of support", re.I)
+_LIFECYCLE_EOL = re.compile(r"^- [^\n]+: 지원 종료\(EOL", re.M)
+EOL_MIGRATE = "지원이 끝난 판(EOL)은 보안 업데이트가 더 나오지 않으므로, 아직 지원되는 판으로 옮긴다."
+_RULES_SECTION = re.compile(r"^\[Public detection rules found\]\n((?:- [^\n]*\n?)+)", re.M)
 
 _table: Optional[Dict] = None
 _lock = threading.Lock()
@@ -415,17 +430,48 @@ def tidy_text(text: str, state: Dict, today, stats: Counter) -> str:
 
 _LINE_HEAD = re.compile(r"^(\*\*[^*\n]+\*\*\s*[–-]\s*)(.*)$")
 _LINE_TAIL = re.compile(r"^(.*?)((?: \(T\d{4}(?:\.\d{3})?: [^()\n]*\))?\.?(?: \[추정\])?)$")
+_EXPLOITATION_HEAD = "**실제 악용**"
+
+
+def _as_sentence(text: str) -> str:
+    text = text.strip().rstrip(" .")
+    return f"{text}." if text else ""
+
+
+def _exploitation_out_of_scenario(out: Dict, stats: Counter) -> None:
+    scenario = out.get("scenario")
+    if out.get("exploitation") or not isinstance(scenario, str) or _EXPLOITATION_HEAD not in scenario:
+        return
+    lines = scenario.split("\n")
+    for i, line in enumerate(lines):
+        m = _LINE_HEAD.match(line)
+        if m and m.group(1).startswith(_EXPLOITATION_HEAD):
+            del lines[i]
+            out["scenario"] = "\n".join(lines)
+            out["exploitation"] = m.group(2).strip()
+            stats["악용 줄 칸으로 옮김"] += 1
+            return
 
 
 def tidy_stored(analysis: Dict, state: Dict, today) -> Tuple[Dict, Counter]:
     stats: Counter = Counter()
     out = dict(analysis)
+    _exploitation_out_of_scenario(out, stats)
     for key in ("root_cause", "impact"):
         if isinstance(out.get(key), str) and out[key]:
             out[key] = tidy_text(out[key], state, today, stats)
-    if isinstance(out.get("mitigation"), list):
-        items = [tidy_text(m, state, today, stats) if isinstance(m, str) else m for m in out["mitigation"]]
-        out["mitigation"] = [m for m in items if m]
+    if isinstance(out.get("exploitation"), str):
+        fixed = tidy_text(out["exploitation"], state, today, stats) if out["exploitation"] else ""
+        if not fixed.strip(" ."):
+            fixed = _as_sentence(exploitation_fallback(state)) if exploitation_evidence(state) else ""
+        if fixed:
+            out["exploitation"] = fixed
+        else:
+            del out["exploitation"]
+    for key in ("mitigation", "exposure", "detection"):
+        if isinstance(out.get(key), list):
+            items = [tidy_text(m, state, today, stats) if isinstance(m, str) else m for m in out[key]]
+            out[key] = [m for m in items if m]
     if isinstance(out.get("scenario"), str) and out["scenario"]:
         lines = []
         for line in out["scenario"].split("\n"):
@@ -443,9 +489,7 @@ def tidy_stored(analysis: Dict, state: Dict, today) -> Tuple[Dict, Counter]:
                 if fixed and body.rstrip().endswith("."):
                     fixed += "."
             if not fixed:
-                if not (head.startswith("**실제 악용**") and exploitation_evidence(state)):
-                    continue
-                fixed, tail = exploitation_fallback(state), "."
+                continue
             lines.append(f"{head}{fixed}{tail}")
         out["scenario"] = "\n".join(lines)
     return (out if stats else analysis), stats
@@ -465,10 +509,8 @@ def _resolve(raw, t: AttackTable, stats: Counter) -> str:
     return ""
 
 
-def compose_scenario(steps: List[Dict], t: AttackTable, exploitation: str = "") -> str:
+def compose_scenario(steps: List[Dict], t: AttackTable) -> str:
     lines = ["MITRE ATT&CK 기반 공격 흐름:"]
-    if exploitation:
-        lines.append(f"**실제 악용** – {exploitation.rstrip(' .')}.")
     for s in steps:
         tail = f" ({s['technique']}: {t.display_name(s['technique'])})" if s["technique"] else ""
         mark = f" {_INFERRED}" if s["inferred"] else ""
@@ -514,7 +556,7 @@ def shorten(text: str, cap: int) -> str:
     return head.rstrip(" ,·;:(/") + "…"
 
 
-def check_mitigation(items, facts: str, stats: Counter) -> List[str]:
+def check_items(items, facts: str, stats: Counter, name: str = "대응 방안", limit: int = MAX_MITIGATION) -> List[str]:
     known = facts.lower()
     out: List[str] = []
     for item in items if isinstance(items, list) else []:
@@ -526,16 +568,62 @@ def check_mitigation(items, facts: str, stats: Counter) -> List[str]:
             continue
         missing = [v for v in _versions(full) if not _mentions(known, v.lower())]
         if missing:
-            stats["대응 방안 지움(없는 버전)"] += 1
-            logger.debug(f"  대응 방안에서 뺌 — 입력에 없는 버전 {missing}: {full[:80]}")
+            stats[f"{name} 지움(없는 버전)"] += 1
+            logger.debug(f"  {name}에서 뺌 — 입력에 없는 버전 {missing}: {full[:80]}")
             continue
         if text != full:
-            stats["대응 방안 줄임"] += 1
+            stats[f"{name} 줄임"] += 1
         out.append(text)
-    if len(out) > MAX_MITIGATION:
-        stats["대응 방안 넘침"] += len(out) - MAX_MITIGATION
-        out = out[:MAX_MITIGATION]
+    if len(out) > limit:
+        stats[f"{name} 넘침"] += len(out) - limit
+        out = out[:limit]
     return out
+
+
+def check_mitigation(items, facts: str, stats: Counter) -> List[str]:
+    return check_items(items, facts, stats, "대응 방안", MAX_MITIGATION)
+
+
+def is_rule_item(item: str) -> bool:
+    return bool(_RULE_ITEM.search(item))
+
+
+def has_rules(facts: str) -> bool:
+    m = _RULES_SECTION.search(facts)
+    return bool(m) and any(not line[2:].lower().startswith("nuclei") for line in m.group(1).splitlines() if line.strip())
+
+
+def eol_supported(facts: str) -> bool:
+    return bool(_EOL_FACT.search(facts))
+
+
+def lifecycle_eol(facts: str) -> bool:
+    return bool(_LIFECYCLE_EOL.search(facts))
+
+
+def _without_unfounded_eol(items: List[str], facts: str, stats: Counter, name: str) -> List[str]:
+    if eol_supported(facts):
+        return items
+    kept = [i for i in items if not _EOL_WORD.search(i)]
+    if len(kept) != len(items):
+        stats[f"{name} 지움(근거 없는 지원 종료)"] += len(items) - len(kept)
+    return kept
+
+
+def _without_unknown_sids(items: List[str], facts: str, stats: Counter) -> List[str]:
+    kept = []
+    for item in items:
+        if any(sid not in facts for sid in _SID_REF.findall(item)):
+            stats["탐지 방법 지움(없는 SID)"] += 1
+            continue
+        kept.append(item)
+    return kept
+
+
+def _as_items(value) -> list:
+    if isinstance(value, list):
+        return value
+    return [value] if isinstance(value, str) and value.strip() else []
 
 
 def exploitation_evidence(state: Dict) -> bool:
@@ -579,23 +667,48 @@ def finalize(raw: Dict, state: Dict, facts: str, t: AttackTable,
 
     exploitation = ""
     if exploitation_evidence(state):
-        exploitation = tidy(_clean(_clean(raw.get("exploitation"), _MAX_EXPLOITATION).replace(_INFERRED, " ")))
+        exploitation = _as_sentence(tidy(_clean(_clean(raw.get("exploitation"), _MAX_EXPLOITATION).replace(_INFERRED, " "))))
         if not exploitation:
             stats["악용 현황 채움"] += 1
-            exploitation = exploitation_fallback(state)
+            exploitation = _as_sentence(exploitation_fallback(state))
     elif _clean(raw.get("exploitation")):
         stats["악용 현황 뺌(근거 없음)"] += 1
     mitigation = [m for m in (tidy(m) for m in check_mitigation(raw.get("mitigation"), facts, stats)) if m]
+    detection = [d for d in (tidy(d) for d in check_items(_as_items(raw.get("detection")), facts, stats,
+                                                         "탐지 방법", MAX_DETECTION)) if d]
+    exposure = [e for e in (tidy(e) for e in check_items(_as_items(raw.get("exposure")), facts, stats,
+                                                        "노출 확인", MAX_EXPOSURE)) if e]
+    moved = [m for m in mitigation if is_rule_item(m)]
+    if moved:
+        stats["탐지 룰 항목 옮김"] += len(moved)
+        mitigation = [m for m in mitigation if not is_rule_item(m)]
+        detection += [m for m in moved if m not in detection]
+    detection = _without_unknown_sids(detection, facts, stats)
+    mitigation = _without_unfounded_eol(mitigation, facts, stats, "대응 방안")
+    exposure = _without_unfounded_eol(exposure, facts, stats, "노출 확인")
+    detection = _without_unfounded_eol(detection, facts, stats, "탐지 방법")
     if exploitation_evidence(state) and not any(is_compromise_check(m) for m in mitigation) \
             and len(mitigation) < MAX_MITIGATION:
         stats["침해 점검 항목 채움"] += 1
         mitigation.append(COMPROMISE_CHECK)
+    if lifecycle_eol(facts) and not any(_EOL_WORD.search(m) for m in mitigation) and len(mitigation) < MAX_MITIGATION:
+        stats["EOL 항목 채움"] += 1
+        mitigation.append(EOL_MIGRATE)
+    if has_rules(facts) and not any(is_rule_item(d) for d in detection):
+        stats["탐지 룰 항목 채움"] += 1
+        detection.insert(0, DETECTION_RULES)
+    if len(detection) > MAX_DETECTION:
+        stats["탐지 방법 넘침"] += len(detection) - MAX_DETECTION
+        detection = detection[:MAX_DETECTION]
     analysis = {
         "root_cause": tidy(_clean(raw.get("root_cause"), 1200)),
-        "scenario": compose_scenario(steps, t, exploitation),
+        "scenario": compose_scenario(steps, t),
         "impact": tidy(_clean(raw.get("impact"), 1200)),
         "mitigation": [m for m in mitigation if m],
     }
+    for key, value in (("exploitation", exploitation), ("exposure", exposure), ("detection", detection)):
+        if value:
+            analysis[key] = value
     return analysis, stats
 
 

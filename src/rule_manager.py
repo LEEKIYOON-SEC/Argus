@@ -143,6 +143,7 @@ def _fetch_text(entry: Dict) -> Optional[str]:
 
 
 _VER_KEPT = rule_license.CROWDSEC_ENGINES
+_DATE_KEPT = ("elastic",)
 
 
 def _pack(entry: Dict) -> Dict:
@@ -155,6 +156,10 @@ def _pack(entry: Dict) -> Dict:
     }
     if packed["engine"] in _VER_KEPT and entry.get("ver"):
         packed["ver"] = str(entry["ver"])
+    if packed["engine"] in _DATE_KEPT:
+        for key in ("date", "title"):
+            if entry.get(key):
+                packed[key] = str(entry[key])
     return rule_license.apply(packed)
 
 
@@ -190,6 +195,7 @@ def rule_key(rule: Dict) -> Tuple[str, str]:
 _REV = re.compile(r"\brev\s*:\s*(\d+)")
 _SIGMA_VER = re.compile(r"^(modified|date)\s*:\s*['\"]?([^'\"\s#]+)", re.M)
 _SPLUNK_VER = re.compile(r"^version\s*:\s*['\"]?([^'\"\s#]+)", re.M)
+_YARAL_VER = re.compile(r"^\s*version\s*=\s*\"([^\"]+)\"", re.M)
 
 
 def version(rule: Dict) -> str:
@@ -203,8 +209,11 @@ def version(rule: Dict) -> str:
     if engine == "sigma" and code:
         found = dict(_SIGMA_VER.findall(code))
         return found.get("modified") or found.get("date") or ""
-    if engine == "splunk" and code:
+    if engine in ("splunk", "sentinel") and code:
         m = _SPLUNK_VER.search(code)
+        return m.group(1) if m else ""
+    if engine == "secops" and code:
+        m = _YARAL_VER.search(code)
         return m.group(1) if m else ""
     return str(rule.get("ver") or "")
 
@@ -273,5 +282,7 @@ def missing(cve_id: str, snapshot) -> bool:
             return True
         new_ver, old_ver = version(entry), version(old)
         if new_ver and old_ver and new_ver != old_ver:
+            return True
+        if entry.get("title") and entry.get("title") != old.get("title"):
             return True
     return any(_overrun(r) for r in singles)

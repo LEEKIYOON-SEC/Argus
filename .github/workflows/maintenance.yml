@@ -24,8 +24,9 @@ on:
           - backfill-record-dates
           - restore-titles
           - backfill-rules
+          - analysis-trial
       dry_run:
-        description: 'backfill-cvss · restore-titles · backfill-rules: 계산만 하고 저장하지 않기'
+        description: 'backfill-cvss · restore-titles · backfill-rules: 계산만 하고 저장하지 않기 · analysis-trial: 모델을 부르지 않기'
         type: boolean
         default: false
 
@@ -69,12 +70,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python src/build_rule_index.py
-
-      - name: Measure trial rule sources
-        if: ${{ (github.event_name == 'schedule' && github.event.schedule == '40 3 * * 0') || inputs.task == 'rule-index' }}
-        continue-on-error: true
-        timeout-minutes: 30
-        run: python src/rule_trials.py
 
       - name: Backfill currently exploited (KEV)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.task == 'backfill-exploited' }}
@@ -189,6 +184,26 @@ jobs:
           BACKFILL_RULES_BUDGET_S: '2700'
         run: python src/backfill_rules.py ${{ inputs.dry_run && '--dry-run' || '' }}
 
+      - name: Set up Node for the analysis trial
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.task == 'analysis-trial' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Analysis thinking trial
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.task == 'analysis-trial' }}
+        timeout-minutes: 45
+        env:
+          ARGUS_STORE: turso
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANALYSIS_TRIAL_BUDGET_S: '2100'
+        run: python src/analysis_trial.py ${{ inputs.dry_run && '--dry-run' || '' }}
+
       - name: Backfill affected vendors
         if: ${{ (github.event_name == 'schedule' && github.event.schedule == '40 3 * * 0') || (github.event_name == 'workflow_dispatch' && inputs.task == 'backfill-vendors') }}
         continue-on-error: true
@@ -201,10 +216,10 @@ jobs:
 
       - name: Carry forward published data
         id: carry
-        if: ${{ github.event_name == 'schedule' || inputs.task == 'package-index' || inputs.task == 'rule-index' }}
+        if: ${{ github.event_name == 'schedule' || inputs.task == 'package-index' || inputs.task == 'rule-index' || inputs.task == 'analysis-trial' }}
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
-          ARGUS_FRESH_FILES: cve-packages.json,detection-rules.json,rule-trials.json
+          ARGUS_FRESH_FILES: cve-packages.json,detection-rules.json,analysis-trials.json
         run: python src/fetch_published.py
 
       - name: Set up Node

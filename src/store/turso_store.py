@@ -353,6 +353,11 @@ class TursoStore(Store):
             out["stale" if level == 0 else "old"] += n
         return out
 
+    def analysis_trial_ids(self, days: int = SITE_DAYS) -> List[Tuple[str, str, bool]]:
+        rows = self._query(f"SELECT id, tier, is_kev FROM cves WHERE has_analysis = 1 AND +tier IN ('T0', 'T1') AND {self.VISIBLE}",
+                           (_days_ago(days),))
+        return [(str(cid), str(tier), bool(kev)) for cid, tier, kev in rows]
+
     _RECHECK_COLS = ("id", "cvss_score", "epss_score", "is_kev",
                      "has_official_rules", "last_rule_check_at", "last_alert_at")
 

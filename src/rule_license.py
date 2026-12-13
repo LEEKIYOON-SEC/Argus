@@ -12,7 +12,12 @@ SOURCES = {
     "vulncheck-community": {"license": "Apache-2.0",
                             "license_url": "https://github.com/vulncheck-oss/initial-access-community/blob/main/LICENSE"},
     "crowdsec": {"license": "MIT", "license_url": "https://github.com/crowdsecurity/hub/blob/master/LICENSE"},
+    "sentinel": {"license": "MIT", "license_url": "https://github.com/Azure/Azure-Sentinel/blob/master/LICENSE"},
+    "secops": {"license": "Apache-2.0", "license_url": "https://github.com/chronicle/detection-rules/blob/main/LICENSE"},
+    "elastic": {"license": "Elastic License 2.0",
+                "license_url": "https://github.com/elastic/detection-rules/blob/main/LICENSE.txt"},
 }
+LINK_ONLY_SOURCES = ("elastic",)
 
 NAMED_SOURCES = {"VulnCheck Community": "vulncheck-community"}
 
@@ -27,14 +32,17 @@ YARA_REPOS = {
 
 NETWORK_ENGINES = ("snort2", "snort3", "suricata5", "suricata7")
 CROWDSEC_ENGINES = ("crowdsec_appsec", "crowdsec_scenario")
-SINGLE_DETECTION_ENGINES = ("sigma", "yara", "splunk") + CROWDSEC_ENGINES
-SINGLE_ENGINES = ("sigma", "nuclei", "splunk", "yara") + CROWDSEC_ENGINES
+SIEM_ENGINES = ("sentinel", "secops", "elastic")
+SINGLE_DETECTION_ENGINES = ("sigma", "yara", "splunk") + CROWDSEC_ENGINES + SIEM_ENGINES
+SINGLE_ENGINES = ("sigma", "nuclei", "splunk", "yara") + CROWDSEC_ENGINES + SIEM_ENGINES
 LINK_ONLY_ENGINES = ("nuclei",)
 SOURCE_NAMES = {"et-open": "ET Open", "snort-community": "Snort Community", "vulncheck-community": "VulnCheck",
                 "crowdsec": "CrowdSec", "sigma": "SigmaHQ", "splunk": "Splunk ESCU", "yara": "YARA Forge",
-                "nuclei": "nuclei-templates"}
+                "nuclei": "nuclei-templates", "sentinel": "Microsoft Sentinel", "secops": "Google SecOps",
+                "elastic": "Elastic"}
 ENGINE_TITLES = {"sigma": "Sigma", "yara": "YARA", "splunk": "Splunk ESCU", "nuclei": "nuclei",
-                 "crowdsec_appsec": "CrowdSec AppSec", "crowdsec_scenario": "CrowdSec 시나리오"}
+                 "crowdsec_appsec": "CrowdSec AppSec", "crowdsec_scenario": "CrowdSec 시나리오",
+                 "sentinel": "Microsoft Sentinel", "secops": "Google SecOps", "elastic": "Elastic"}
 SOURCE_UNITS = {"VulnCheck Community": "vulncheck"}
 
 _GITHUB = re.compile(r"github\.com/+([^/\s]+)/+([^/\s#?]+)", re.I)
@@ -91,7 +99,7 @@ def terms(rule: Dict) -> Dict:
         return {"license": str(rule.get("license") or ""), "license_url": str(rule.get("license_url") or ""),
                 "holder": "", "link_only": engine in LINK_ONLY_ENGINES}
     return {"license": base["license"], "license_url": base["license_url"], "holder": "",
-            "link_only": engine in LINK_ONLY_ENGINES}
+            "link_only": engine in LINK_ONLY_ENGINES or source in LINK_ONLY_SOURCES}
 
 
 def apply(rule: Dict) -> Dict:

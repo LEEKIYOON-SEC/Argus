@@ -75,7 +75,8 @@ def _triggers_of(state: dict, verdict) -> list:
 
 _EXPORT_SCHEMA = 6
 _MAX_REFERENCES = 8
-_ANALYSIS_KEYS = ("root_cause", "scenario", "impact")
+_ANALYSIS_KEYS = ("root_cause", "scenario", "impact", "exploitation")
+_ANALYSIS_LISTS = (("mitigation", 6), ("exposure", analysis_check.MAX_EXPOSURE), ("detection", analysis_check.MAX_DETECTION))
 
 
 def _analysis_of(state: dict, tier: str) -> dict:
@@ -89,10 +90,14 @@ def _analysis_of(state: dict, tier: str) -> dict:
         value = raw.get(key)
         if isinstance(value, str) and value.strip():
             out[key] = value.strip()
-    steps = [s.strip() for s in (raw.get("mitigation") or [])
-             if isinstance(s, str) and s.strip()]
-    if steps:
-        out["mitigation"] = steps[:6]
+    for key, cap in _ANALYSIS_LISTS:
+        value = raw.get(key)
+        items = [s.strip() for s in (value if isinstance(value, list) else []) if isinstance(s, str) and s.strip()]
+        if items:
+            out[key] = items[:cap]
+    rule = raw.get("rule")
+    if out and isinstance(rule, int) and not isinstance(rule, bool):
+        out["rule"] = rule
     return out
 
 

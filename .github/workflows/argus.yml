@@ -49,6 +49,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Set up Node
+        continue-on-error: true
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Run bulk lane
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
@@ -80,13 +86,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           ARGUS_FRESH_FILES: cves.json,stats.json,cve-products.json,cve-facts.json
         run: python src/fetch_published.py
-
-      - name: Set up Node
-        if: always() && steps.carry.outcome == 'success'
-        continue-on-error: true
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
 
       - name: Build CVE context
         if: always() && steps.carry.outcome == 'success'
