@@ -30,7 +30,7 @@ function lcLink(url, text) {
 }
 
 function lcHost(url) {
-  try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return '원출처'; }
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return '링크'; }
 }
 
 function lcFetched(ts) {
@@ -150,7 +150,7 @@ function lcGroup(slug, entries) {
     </table></div>
     ${more}
     <div class="lc-src">${escapeHtml(lcPhaseNames(meta))}${lcPhaseNames(meta) ? '<br>' : ''}출처: ${
-      lcLink(meta.source_url, 'endoflife.date')}${isSafeUrl(meta.original_source_url) ? ` · 원출처 정책: ${lcLink(meta.original_source_url, lcHost(meta.original_source_url))}` : ''} · 수집 ${escapeHtml(lcFetched(meta.fetched_at))}</div>
+      lcLink(meta.source_url, 'endoflife.date')}${isSafeUrl(meta.original_source_url) ? ` · 제조사 정책: ${lcLink(meta.original_source_url, lcHost(meta.original_source_url))}` : ''} · 수집 ${escapeHtml(lcFetched(meta.fetched_at))}</div>
   </div>`;
 }
 
@@ -173,7 +173,7 @@ function lcUnresolvedName(slug) {
 function renderLifecycleSection(cve, d) {
   if (!LC) return '';
   if (!lifecycleData) {
-    return '<p class="lc-empty">수명주기 데이터(data/lifecycle.json)를 불러오지 못해 영향 제품을 모두 UNKNOWN으로 둡니다.</p>';
+    return '<p class="lc-empty">수명주기 데이터를 불러오지 못해 영향 제품을 모두 UNKNOWN으로 둡니다.</p>';
   }
   const r = cveLifecycle(cve);
   const groups = new Map();
@@ -196,8 +196,8 @@ function renderLifecycleSection(cve, d) {
     ? `${reasons}${blocks}${partial}${unresolved}${untracked}`
     : '<p class="lc-empty">영향 제품 정보가 없어 수명주기를 표시할 수 없습니다 (UNKNOWN).</p>';
   return `${blocks ? lcLegend() : ''}${body}
-    <div class="lc-foot">날짜와 단계 이름은 endoflife.date 값을 그대로 옮기고, 없는 값은 '-'로 둡니다. 상태는 오늘(${escapeHtml(lcToday)}) 기준으로 계산합니다.
-      릴리스는 영향 버전 문자열에서 읽을 수 있을 때만 연결합니다. 수동 지정은 data/lifecycle_aliases.json, 자동 연결은 CPE · 제품명 규칙입니다. 출처: endoflife.date (MIT · Copyright 2020 endoflife.date contributors)</div>`;
+    <div class="lc-foot">날짜와 단계 이름은 endoflife.date 값 그대로이고, 상태는 오늘(${escapeHtml(lcToday)}) 기준입니다.
+      릴리스는 영향 버전에서 읽을 수 있을 때만 연결합니다. 출처: endoflife.date (MIT · Copyright 2020 endoflife.date contributors)</div>`;
 }
 
 
@@ -315,8 +315,8 @@ function lcPickHtml(p, m, words) {
     ? `<span class="lc-dday">D-${near.days}</span>`
     : p.allEol ? '<span class="lc-gone">전체 EOL</span>' : '';
   const tip = near
-    ? `${p.name} — 90일 안에 EOL: ${p.soon.map(s => `${s.rel.cycle} ${s.rel.eol_date} (D-${s.days})`).join(', ')}`
-    : p.allEol ? `${p.name} — 모든 버전이 EOL` : '';
+    ? `${p.name} · 90일 안에 EOL: ${p.soon.map(s => `${s.rel.cycle} ${s.rel.eol_date} (D-${s.days})`).join(', ')}`
+    : p.allEol ? `${p.name} · 모든 버전이 EOL` : '';
   return `<button type="button" class="lc-pick" data-slug="${escapeHtml(p.slug)}"${tip ? ` title="${escapeHtml(tip)}"` : ''} aria-expanded="${open}"${
     open ? ` aria-controls="lc-d-${escapeHtml(p.slug)}"` : ''}><span class="lc-pick-main"><span class="lc-pick-name">${
     words.length ? lcMark(p.name, words) : escapeHtml(p.name)}</span>${sub ? `<span class="lc-pick-sub">${sub}</span>` : ''}</span>${chip}</button>`;
@@ -394,7 +394,7 @@ function lcDetailHtml(p, m) {
     </table></div>
     ${rest.length ? `<button type="button" class="lc-toggle" data-action="lc-rows" data-more="${rest.length}" data-kind="${kind}">${kind} ${rest.length}개 더 보기</button>` : ''}
     <div class="lc-src">${escapeHtml(names)}${names ? '<br>' : ''}출처: ${lcLink(p.meta.source_url, 'endoflife.date')}${
-      isSafeUrl(p.meta.original_source_url) ? ` · 원출처 정책: ${lcLink(p.meta.original_source_url, lcHost(p.meta.original_source_url))}` : ''} · 수집 ${
+      isSafeUrl(p.meta.original_source_url) ? ` · 제조사 정책: ${lcLink(p.meta.original_source_url, lcHost(p.meta.original_source_url))}` : ''} · 수집 ${
       escapeHtml(lcFetched(p.meta.fetched_at))}</div>
   </div>`;
 }
@@ -427,7 +427,7 @@ function renderLifecycleView() {
   if (!idx) {
     if (lcCatalog.state === 'idle') loadLifecycleCatalog();
     box.innerHTML = lcCatalog.state === 'error'
-      ? `<p class="empty-state">제품 수명주기 목록(data/lifecycle_catalog.json)을 불러오지 못했습니다.
+      ? `<p class="empty-state">제품 수명주기 목록을 불러오지 못했습니다.
           <button type="button" class="lc-toggle" data-lc-retry>다시 불러오기</button></p>`
       : '<p class="empty-state">제품 수명주기 목록을 불러오는 중…</p>';
     if (count) count.textContent = '';
@@ -460,7 +460,7 @@ function renderLifecycleView() {
     asof.innerHTML = `endoflife.date 제품 <b>${idx.products.length.toLocaleString()}</b>개 · 버전 <b>${releases.toLocaleString()}</b>개의 지원 일정 · 상태 기준일 ${escapeHtml(lcToday)}`;
   }
   const meta = document.getElementById('lc-meta');
-  if (meta) meta.textContent = `endoflife.date API v1 · 매일 확인하고 바뀐 날만 새로 씁니다 · 마지막 변경 ${lcFetched(idx.data.generated_at)}`;
+  if (meta) meta.textContent = `endoflife.date · 매일 확인 · 마지막 변경 ${lcFetched(idx.data.generated_at)}`;
   const soonN = document.getElementById('lc-soon-n');
   if (soonN) soonN.textContent = soonProducts.length.toLocaleString();
   const soonBtn = document.getElementById('lc-soon');

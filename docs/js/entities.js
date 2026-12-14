@@ -29,13 +29,13 @@
   };
 
   const SOURCES = {
-    'cve-record': { provides: ['severity', 'product', 'remediation', 'text'], name: 'CVE 레코드', provider: 'CVE Program · 빠진 CVSS · 영향 제품은 NVD에서 보충',
+    'cve-record': { provides: ['severity', 'product', 'remediation', 'text'], name: 'CVE 레코드', provider: 'CVE Program (빠진 CVSS · 영향 제품은 NVD로 보충)',
                     url: 'https://www.cve.org/', kind: 'source', role: '제목 · 설명 · 영향 제품 · CVSS · CWE · 참고 링크', cadence: '5분마다 (변경분)',
                     terms: [{ label: 'CVE 이용약관', url: 'https://www.cve.org/Legal/TermsOfUse', note: '저작권 표기 · 약관 문구 필요' },
                             { label: 'NVD 이용약관', url: 'https://nvd.nist.gov/developers/terms-of-use', note: 'NVD 고지 문구 필요' }] },
     osv: { provides: ['remediation'], name: 'OSV.dev', provider: '', url: 'https://osv.dev', kind: 'source',
            role: '패키지별 수정 버전', cadence: '매주',
-           terms: [{ label: '원 DB마다 다름', url: 'https://google.github.io/osv.dev/data/',
+           terms: [{ label: '출처 DB마다 다름', url: 'https://google.github.io/osv.dev/data/',
                      note: 'GitHub Advisory Database CC-BY 4.0 · Ubuntu CC-BY-SA 4.0 등' }] },
     'ai-discovery': { provides: ['discovery'], name: 'AI 발견 기록', provider: 'Anthropic CVD 공개 원장 · CVE 레코드의 발견자 표기', url: 'https://red.anthropic.com/',
                       kind: 'source', role: 'AI가 찾아 공개한 취약점인지와 발견한 곳', cadence: '6시간마다',
@@ -54,14 +54,14 @@
                        role: '악용 근거 (등재 여부)', cadence: '6시간마다',
                        terms: [{ label: 'VulnCheck 이용 조건', url: 'https://docs.vulncheck.com/community/vulncheck-kev/attribution', note: '출처 표기 필수' }] },
     'cisa-adp': { provides: ['exploitation', 'automation', 'severity'], name: 'CISA SSVC (vulnrichment)', provider: 'CISA', url: 'https://github.com/cisagov/vulnrichment', kind: 'source',
-                  role: 'SSVC 판정 (Exploitation · Automatable · Technical Impact) · 보충 CVSS', cadence: '5분마다 (CVE 레코드와 함께)',
+                  role: 'SSVC 판정(악용 · 자동화 가능 · 기술적 영향) · 보충 CVSS', cadence: '5분마다 (CVE 레코드와 함께)',
                   terms: [{ label: 'CC0 1.0', url: URL_LICENSE.cc0Vulnrichment }] },
     'first-epss': { provides: ['probability'], name: 'EPSS', provider: 'FIRST.org', url: 'https://www.first.org/epss/', kind: 'source',
                     role: '30일 안에 악용될 확률 예측', cadence: '6시간마다',
                     terms: [{ label: '라이선스 표기 없음', url: 'https://www.first.org/epss/faq', note: '출처 표기 요청' }] },
     'exploit-db': { provides: ['exploit'], name: 'Exploit-DB', provider: '', url: CTX.URL.exploitdb, kind: 'source',
                     role: '공개 익스플로잇 항목', cadence: '매일',
-                    terms: [{ label: '익스플로잇마다 작성자 저작', url: '' }] },
+                    terms: [{ label: '익스플로잇마다 작성자 저작권', url: '' }] },
     metasploit: { provides: ['exploit'], name: 'Metasploit Framework', provider: 'Rapid7', url: CTX.URL.metasploit, kind: 'source',
                   role: '공격 모듈 이름 · 등급', cadence: '매일',
                   terms: [{ label: 'BSD-3-Clause', url: URL_LICENSE.msf }] },
@@ -105,8 +105,8 @@
     endoflife: { provides: ['lifecycle'], name: 'endoflife.date', provider: '', url: CTX.URL.endoflife, kind: 'source',
                  role: '제품 버전의 지원 단계 · EOL', cadence: '매일',
                  terms: [{ label: 'MIT', url: URL_LICENSE.endoflife }] },
-    'rule-index': { provides: ['detection'], name: 'Argus 탐지 룰 색인', provider: 'Argus', url: '', kind: 'derived',
-                    role: '공개 룰 저장소를 CVE ID로 색인한 결과' },
+    'rule-index': { provides: ['detection'], name: '공개 룰 저장소', provider: 'Argus', url: '', kind: 'derived',
+                    role: '공개 룰 저장소에서 CVE ID로 찾은 탐지 룰' },
     gemma: { provides: ['text'], name: 'AI 번역', provider: '', url: '', kind: 'ai', role: '제목 한국어 번역 · 설명 요약' },
     argus: { provides: ['derived'], name: 'Argus', provider: 'Argus', url: '', kind: 'derived',
              role: 'Argus 계산 결과: 알림 등급 · 심각도 등급 · 신호 · 신호 조합 · 출처 간 차이' },
@@ -196,7 +196,7 @@
     const facts = d.facts;
     const ev = d.evidence || null;
     const files = d.files || {};
-    const observed = { at: files.cves || null, label: 'cves.json 생성 시각' };
+    const observed = { at: files.cves || null, label: 'CVE 목록 생성 시각' };
 
     const evidence = [];
     for (const [group, type] of Object.entries(GROUP_TYPE)) {
@@ -215,7 +215,7 @@
         evidence.push(e);
       }
     }
-    const evObserved = { at: files.evidence || null, label: 'cve-evidence.json 생성 시각' };
+    const evObserved = { at: files.evidence || null, label: '출처 날짜 생성 시각' };
     for (const e of evidence) {
       if (!ev) continue;
       if (e.source === 'cisa-kev' && e.type === 'exploitation' && e.status === 'present' && ev.kev) {
@@ -348,7 +348,7 @@
         const type = code === 'EXPLOITATION_SSVC' ? 'exploitation' : 'exploit';
         sides = evidence.filter(e => e.type === type && e.status === 'present' && e.source !== 'cisa-adp')
           .map(e => ({ source: e.source, value: `${e.sourceName} ${e.value}`, evidence: e.id }))
-          .concat([{ source: 'cisa-adp', value: `CISA SSVC Exploitation: ${cve.ssvc_exploitation}`, evidence: null }]);
+          .concat([{ source: 'cisa-adp', value: `CISA SSVC 판정: ${CTX.ssvcExploitationLabel(cve.ssvc_exploitation)}`, evidence: null }]);
       } else if (code === 'CVSS_VERSIONS') {
         sides = scores.filter(s => s.kind === 'cvss' && s.value).map(s => ({ source: null, value: `CVSS ${s.version} ${s.value} (${s.band})`,
                                                                            evidence: s.id, primary: s.primary }));
