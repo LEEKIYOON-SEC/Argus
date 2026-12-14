@@ -954,11 +954,12 @@ def _main() -> None:
 
     backfill_reports(db, deadline)
     lap("리포트 보강")
-    refresh_reports(db, deadline)
-    lap("분석 다시 만들기")
 
     translate_tracked(db, deadline)
     lap("번역")
+
+    refresh_reports(db, deadline)
+    lap("분석 다시 만들기")
 
     pstate.merge_rpd_state(rate_limit_manager.take_rpd_delta())
 
