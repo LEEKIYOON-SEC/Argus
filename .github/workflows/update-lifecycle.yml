@@ -81,6 +81,7 @@ jobs:
     if: needs.refresh.outputs.artifact == 'success'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
     concurrency:
@@ -90,6 +91,47 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Note deploy start
+        id: before
+        run: echo "at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the deployed bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: ${{ runner.temp }}/deployed
+
+      - name: Check deployed files
+        id: check
+        continue-on-error: true
+        env:
+          ARGUS_PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          ARGUS_DEPLOY_AT: ${{ steps.before.outputs.at }}
+        run: python3 src/check_deployed.py "$RUNNER_TEMP/deployed/artifact.tar"
+
+      - name: Note second deploy start
+        id: before_again
+        if: steps.check.outputs.verdict == 'broken'
+        run: echo "at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to GitHub Pages again
+        id: redeploy
+        if: steps.check.outputs.verdict == 'broken'
+        uses: actions/deploy-pages@v4
+
+      - name: Check deployed files again
+        if: always() && steps.check.outcome == 'failure'
+        env:
+          ARGUS_PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          ARGUS_DEPLOY_AT: ${{ steps.before_again.outputs.at || steps.before.outputs.at }}
+          ARGUS_REDEPLOYED: ${{ steps.redeploy.outcome }}
+          ARGUS_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: python3 src/check_deployed.py --alert "$RUNNER_TEMP/deployed/artifact.tar"

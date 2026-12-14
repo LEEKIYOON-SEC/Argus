@@ -15,6 +15,7 @@ _REPO_DATA = os.path.join(os.path.dirname(_THIS_DIR), "data")
 
 _REQUIRED = {"cves.json", "stats.json"}
 _SEEDED = {"lifecycle.json", "lifecycle_aliases.json", "lifecycle_catalog.json"}
+_FALLBACK = {"analysis-trials.json"}
 
 
 def _base_url() -> str:
@@ -35,6 +36,7 @@ def fetch(name: str, base: str) -> bool:
         print(f"  {name}: 내려받기 실패 ({e})", flush=True)
         return False
     if not data:
+        print(f"  {name}: 사이트 파일이 비어 있음 — 무시", flush=True)
         return False
     if name.endswith(".json"):
         try:
@@ -84,6 +86,10 @@ def main(names) -> int:
                 continue
         if not fetch(name, base) and not (
                 os.path.exists(path) and os.path.getsize(path) > 0):
+            if name in _FALLBACK:
+                print(f"  {name}: 사이트에서 받지 못함 → 저장소 data/ 사본으로 대신한다", flush=True)
+                if seed(name):
+                    continue
             missing.append(name)
 
     blocking = [m for m in missing if m in _REQUIRED]

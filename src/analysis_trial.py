@@ -25,6 +25,7 @@ from report import analysis_inputs, compact, report_state
 LEVELS = ("minimal", "low", "medium", "high")
 GROUPS = ("KEV", "T0", "T1")
 OUT_FILE = "analysis-trials.json"
+REPO_COPY = os.path.join(os.path.dirname(_THIS_DIR), "data", OUT_FILE)
 SCHEMA = 2
 PER_GROUP = int(os.environ.get("ANALYSIS_TRIAL_PER_GROUP", "10"))
 MAX_OUTPUT_TOKENS = int(os.environ.get("ANALYSIS_TRIAL_MAX_OUTPUT_TOKENS", "16384"))
@@ -263,9 +264,20 @@ def published() -> Optional[Dict]:
         data = pages.fetch_published(OUT_FILE)
         loaded = json.loads(data.decode("utf-8")) if data else None
     except Exception as e:
-        logger.warning(f"사이트의 지난 시험 결과를 읽지 못했다 — 표본을 새로 뽑고 이번 결과만 남는다: {e}")
+        logger.warning(f"사이트의 지난 시험 결과를 읽지 못했다: {e}")
+        loaded = None
+    if isinstance(loaded, dict):
+        return loaded
+    try:
+        with open(REPO_COPY, encoding="utf-8") as f:
+            copy = json.load(f)
+    except (OSError, ValueError) as e:
+        logger.warning(f"저장소 사본도 쓸 수 없다 — 표본을 새로 뽑고 이번 결과만 남는다: {e}")
         return None
-    return loaded if isinstance(loaded, dict) else None
+    if not isinstance(copy, dict):
+        return None
+    logger.info(f"사이트에 지난 시험 결과가 없어 저장소 사본(data/{OUT_FILE}, {copy.get('generated_at')})을 쓴다")
+    return copy
 
 
 def main(argv: List[str]) -> int:
