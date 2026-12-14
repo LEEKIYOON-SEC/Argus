@@ -43,6 +43,7 @@ class ArgusConfig:
         "thinking_level": None,
         "by_model": {
             "gemini-3.5-flash-lite": {"thinking_level": "medium", "max_output_tokens": 8192},
+            "gemini-3.1-flash-lite": {"thinking_level": "medium", "max_output_tokens": 8192},
         },
     }
 
@@ -54,6 +55,7 @@ class ArgusConfig:
         "snapshot_cap": 80,
 
         "bulk_deadline_minutes": 38,
+        "rule_recheck_reserve_minutes": 5,
         "translation_batch_size": 6,
         "translation_concurrency": 4,
         "translation_backfill_pool": 200,
@@ -66,7 +68,7 @@ class ArgusConfig:
         "analysis_per_run": 100,
         "analysis_refresh_per_run": 20,
         "analysis_refresh_reserve": 300,
-        "analysis_refresh_old": False,
+        "analysis_refresh_old": True,
         "max_rule_recheck": 400,
         "max_rule_refresh": 400,
 

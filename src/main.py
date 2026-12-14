@@ -912,6 +912,17 @@ def sweep_heavy_signals(collector: Collector, db: Store, notifier: SlackNotifier
     return outcomes
 
 
+def _stage_clock(started: float):
+    laps: List[Tuple[str, float]] = []
+    marks = [started]
+
+    def lap(name: str) -> None:
+        now = time.time()
+        laps.append((name, now - marks[-1]))
+        marks.append(now)
+    return laps, lap
+
+
 def _main() -> None:
     started = time.time()
     logger.info("=" * 60)
@@ -919,6 +930,7 @@ def _main() -> None:
     logger.info("=" * 60)
 
     deadline = started + config.PERFORMANCE["bulk_deadline_minutes"] * 60
+    laps, lap = _stage_clock(started)
     collector = Collector()
     db = create_store()
     notifier = SlackNotifier()
@@ -928,24 +940,30 @@ def _main() -> None:
     collector.fetch_vulncheck_kev()
     collector.ai_ledger = ai_provenance.load_anthropic_ledger()
     package_index.get()
+    lap("준비")
 
-    outcomes = sweep_heavy_signals(collector, db, notifier, deadline)
+    reserve = config.PERFORMANCE["rule_recheck_reserve_minutes"] * 60
+    outcomes = sweep_heavy_signals(collector, db, notifier, deadline - reserve)
     if outcomes:
         logger.info(pipeline.summarize(outcomes))
     pipeline.flush_digest(db, notifier, _dashboard_url())
+    lap("대조 · 묶음 알림")
+
+    check_for_official_rules(db, notifier, deadline)
+    lap("공식 룰 재확인")
 
     backfill_reports(db, deadline)
+    lap("리포트 보강")
     refresh_reports(db, deadline)
+    lap("분석 다시 만들기")
 
     translate_tracked(db, deadline)
+    lap("번역")
 
     pstate.merge_rpd_state(rate_limit_manager.take_rpd_delta())
 
-    if time.time() < deadline:
-        check_for_official_rules(db, notifier, deadline)
-    else:
-        logger.warning("⏰ 시간 예산 소진 — 이번 회차는 공식 룰 재확인 · 탐지 룰 갱신을 건너뛴다(다음 회차가 이어서 한다)")
-
+    logger.info("⏱ 단계 시간: " + " · ".join(f"{name} {secs:.0f}초" for name, secs in laps)
+                + f" (예산 {config.PERFORMANCE['bulk_deadline_minutes']}분)")
     logger.info("=" * 60)
     logger.info(f"bulk-lane 완료 · {time.time() - started:.1f}초")
     logger.info("=" * 60)
