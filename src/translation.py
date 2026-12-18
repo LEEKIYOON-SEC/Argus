@@ -173,8 +173,8 @@ def cwe_hint(cwes, limit: int = 2) -> str:
     ids = []
     for value in cwes if isinstance(cwes, list) else []:
         m = re.match(r"^CWE-(\d+)$", str(value or "").strip(), re.IGNORECASE)
-        if m and f"CWE-{m.group(1)}" not in ids:
-            ids.append(f"CWE-{m.group(1)}")
+        if m and f"CWE-{int(m.group(1))}" not in ids:
+            ids.append(f"CWE-{int(m.group(1))}")
     _, _, rank = _cwe_tables()
     ids.sort(key=lambda i: rank.get(i, _WORST))
     parts = []
